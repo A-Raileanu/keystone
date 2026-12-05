@@ -512,9 +512,10 @@ Restart=on-failure
 RestartSec=5
 StateDirectory=keystone
 StateDirectoryMode=0700
-# Binds the AI Port's adoption port, 443, without running as root.
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Binds the AI Port's adoption port, 443, without running as root, and lets the dashboard
+# give each extra AI Port its own LAN address (CAP_NET_ADMIN, scoped to this host's network).
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 NoNewPrivileges=true
 
 [Install]
@@ -581,7 +582,7 @@ echo "initdb_options = '--encoding=UTF8 --locale=C.UTF-8'" >/etc/postgresql-comm
 # ssl-cert first, so the PostgreSQL cluster is created with its TLS certificate.
 apt-get install -y -qq --no-install-recommends ssl-cert >/dev/null
 apt-get install -y -qq --no-install-recommends \
-  ca-certificates curl ffmpeg git postgresql python3 python3-venv >/dev/null
+  ca-certificates curl ffmpeg git iproute2 postgresql python3 python3-venv >/dev/null
 # Protect connects to port 5432, so use the cluster there.
 read -r pg_major pg_cluster < <(pg_lsclusters --no-header | awk '$3 == 5432 {print $1, $2; exit}') ||
   die "No PostgreSQL cluster uses port 5432, which Protect connects to. See: pg_lsclusters"

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import errno
 import hmac
 import json
@@ -530,6 +531,7 @@ class AiPortService:
         self._client_ssl: ssl.SSLContext | None = None
         self._server_ssl: ssl.SSLContext | None = None
         self._mgmt_runner: web.AppRunner | None = None
+        self._socket_activated = False
         self._session: aiohttp.ClientSession | None = None
         self._upload_session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -1086,7 +1088,32 @@ class AiPortService:
             self.store.state.pop("paired_cameras", None)
             self.store.save()
 
-        # Start HTTPS /api/1.2/* management server
+        await self._start_mgmt()
+
+        connector = PinnedTCPConnector(
+            ssl_context=self._client_ssl,
+            expected_fingerprint=self.expected_fingerprint,
+        )
+        self._session = aiohttp.ClientSession(
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
+        )
+        upload_connector = PinnedTCPConnector(
+            ssl_context=self._client_ssl,
+            expected_fingerprint=self.expected_fingerprint,
+        )
+        self._upload_session = aiohttp.ClientSession(
+            connector=upload_connector,
+            timeout=aiohttp.ClientTimeout(total=20, sock_connect=10),
+        )
+        self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
+        if self.config.controller.api_key and self.identity.primary:
+            self._camera_names_task = asyncio.create_task(
+                self._camera_names_loop(), name="keystone-aiport-camera-names"
+            )
+
+    async def _start_mgmt(self) -> None:
+        """Serve the HTTPS /api/1.2/* management API Protect adopts the port through."""
         mgmt_app = self.create_mgmt_app()
         self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
         await self._mgmt_runner.setup()
@@ -1102,6 +1129,7 @@ class AiPortService:
         try:
             if port == 443 and self.identity.primary:
                 sockets = activated_sockets(AIPORT_SOCKET)
+            self._socket_activated = bool(sockets)
             if sockets:
                 for sock in sockets:
                     await web.SockSite(self._mgmt_runner, sock, ssl_context=self._server_ssl).start()
@@ -1148,27 +1176,27 @@ class AiPortService:
             self.config.aiport.model,
         )
 
-        connector = PinnedTCPConnector(
-            ssl_context=self._client_ssl,
-            expected_fingerprint=self.expected_fingerprint,
-        )
-        self._session = aiohttp.ClientSession(
-            connector=connector,
-            timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
-        )
-        upload_connector = PinnedTCPConnector(
-            ssl_context=self._client_ssl,
-            expected_fingerprint=self.expected_fingerprint,
-        )
-        self._upload_session = aiohttp.ClientSession(
-            connector=upload_connector,
-            timeout=aiohttp.ClientTimeout(total=20, sock_connect=10),
-        )
-        self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
-        if self.config.controller.api_key and self.identity.primary:
-            self._camera_names_task = asyncio.create_task(
-                self._camera_names_loop(), name="keystone-aiport-camera-names"
-            )
+    async def rebind(self, bind_host: str) -> None:
+        """Move the management listener to ``bind_host``.
+
+        Another AI Port can only take TCP 443 on its own IP once this one no longer listens on
+        the wildcard address.
+        """
+        if bind_host == self.bind_host:
+            return
+        if self._socket_activated:
+            raise OSError(errno.EADDRINUSE, "A socket-activated AI Port listener can't move to another address")
+        previous = self.identity
+        if self._mgmt_runner is not None:
+            await self._mgmt_runner.cleanup()
+            self._mgmt_runner = None
+        self.identity = dataclasses.replace(previous, bind_host=bind_host)
+        try:
+            await self._start_mgmt()
+        except BaseException:
+            self.identity = previous
+            await self._start_mgmt()
+            raise
 
     async def stop(self) -> bool:
         first_ok = True
@@ -3360,3 +3388,15 @@ def combined_status(ports: Sequence[AiPortService]) -> dict[str, Any]:
         for s in statuses
     ]
     return merged
+
+
+def failed_port_summary(hostname: str, advertise_ip: str, error: str) -> dict[str, Any]:
+    """A ``combined_status`` port entry for a configured port that isn't running."""
+    return dict.fromkeys(_PORT_SUMMARY_KEYS) | {
+        "hostname": hostname,
+        "advertiseIp": advertise_ip,
+        "adopted": False,
+        "connected": False,
+        "lastError": error,
+        "pairedCameras": 0,
+    }

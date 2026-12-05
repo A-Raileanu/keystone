@@ -241,6 +241,14 @@ class DiscoveryService:
                 name="keystone-discovery-unicast",
             )
 
+    def add_target(self, target: DiscoveryTarget) -> None:
+        """Answer discovery for another device from now on (the protocol shares this list)."""
+        self._targets.append(target)
+        self.ensure_unicast_announce_loop()
+
+    def remove_target(self, mac: str) -> None:
+        self._targets[:] = [t for t in self._targets if t.mac != mac]
+
     def ensure_unicast_announce_loop(self) -> None:
         """Restart unicast discovery if configured and the previous loop exited."""
         if self._transport is None:

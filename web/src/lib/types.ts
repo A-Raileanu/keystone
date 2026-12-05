@@ -238,6 +238,8 @@ export interface AiPortSummary {
   connected?: boolean
   lastError?: string | null
   pairedCameras?: number
+  /** Added from the dashboard, so it can also be removed there. */
+  managed?: boolean
 }
 
 export interface AiPortStatus {

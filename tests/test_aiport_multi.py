@@ -245,3 +245,24 @@ async def test_runtime_runs_each_port_with_own_identity_and_shared_models(
         await runtime.stop()
     assert runtime.aiports == []
     assert runtime.aiport is None
+
+
+async def test_rebind_moves_the_management_listener(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.controller.host = "192.0.2.10"
+    cfg.device.enabled = False
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.aiport.mgmt_port = 0
+    cfg.aiport.mgmt_use_tls = False
+    monkeypatch.setattr(aiport_mod, "YoloxDetector", lambda **_kw: _DummyDetector())
+    port = aiport_mod.AiPortService(cfg.resolve_defaults(), expected_fingerprint="0" * 64)
+    await port.start()
+    try:
+        assert port.bind_host == "0.0.0.0"
+        assert {addr[0] for addr in port._mgmt_runner.addresses} == {"0.0.0.0"}
+        await port.rebind("127.0.0.1")
+        assert port.bind_host == "127.0.0.1"
+        assert {addr[0] for addr in port._mgmt_runner.addresses} == {"127.0.0.1"}
+    finally:
+        await port.stop()

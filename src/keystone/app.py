@@ -11,6 +11,7 @@ from aiohttp import web
 
 from .acceleration import acceleration_diagnostics
 from .aiport import AiPortService, combined_status
+from .aiport_manager import ManagedAiPorts, discovery_target
 from .brand import APP_NAME, APP_VERSION
 from .config import Config
 from .control import ControlService, DeviceStateStore
@@ -39,6 +40,7 @@ from .tls import (
     load_or_pin_fingerprint,
 )
 from .vlm import VisionClient
+from .web_admin import DashboardAdmin
 from .web_ui import create_status_app
 from .worker import ACTIVITY_MAX_ITEMS, WorkerService
 
@@ -111,6 +113,14 @@ class KeystoneRuntime:
         self.discovery: DiscoveryService | None = None
         self._mgmt_runner: web.AppRunner | None = None
         self._web_runner: web.AppRunner | None = None
+        # Constructor arguments every extra AI Port shares with the primary (models, history).
+        self._aiport_shared: dict[str, Any] = {}
+        self.managed_aiports = ManagedAiPorts(
+            self.config,
+            ports=lambda: self.aiports,
+            discovery=lambda: self.discovery,
+            make_port=lambda identity: AiPortService(self.config, identity=identity, **self._aiport_shared),
+        )
 
     @property
     def aiport(self) -> AiPortService | None:
@@ -158,7 +168,7 @@ class KeystoneRuntime:
                     else {"ready": False, "supported": False}
                 ),
             },
-            "aiport": combined_status(self.aiports) if self.aiports else {"enabled": False},
+            "aiport": self._aiport_status(),
             "worker": self.worker.status() if self.worker else {},
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
@@ -489,6 +499,8 @@ class KeystoneRuntime:
                 self._live_activity,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
+                admin=DashboardAdmin(self.config.state_dir),
+                aiport_admin=self.managed_aiports if self.config.aiport.enabled else None,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()
@@ -533,6 +545,7 @@ class KeystoneRuntime:
                 "embedder": self.embedder if self.config.embeddings.enabled else None,
                 "on_reset": _on_aiport_reset,
             }
+            await self.managed_aiports.load()
             primary_identity, *extra_identities = self.config.aiport_identities()
             primary = AiPortService(self.config, identity=primary_identity, **shared)
             # Extra ports reuse the primary's detectors and Protect camera names, so each model
@@ -544,15 +557,21 @@ class KeystoneRuntime:
                 package_detector=primary.package_detector,
                 camera_names=primary._protect_camera_names,
             )
-            self.aiports = [primary] + [
-                AiPortService(self.config, identity=identity, **shared) for identity in extra_identities
+            self._aiport_shared = shared
+            extras = [
+                AiPortService(self.config, identity=identity, **shared)
+                for identity in extra_identities
+                if not self.managed_aiports.is_managed(identity.hostname)
             ]
+            self.aiports = [primary, *extras]
             if self.worker is not None:
                 self.worker.detector = getattr(primary, "detector", None)
                 self.worker.wait_for_live_detection = self._wait_for_aiport_detection_idle
-            # The primary warms the shared detector; the extra ports then start together.
+            # The primary warms the shared detector; the config.yaml ports then start together,
+            # and dashboard ports last (a failure there is reported rather than fatal).
             await primary.start()
-            await asyncio.gather(*(port.start() for port in self.aiports[1:]))
+            await asyncio.gather(*(port.start() for port in extras))
+            await self.managed_aiports.start()
 
         if self.config.device.discovery_enabled:
             targets: list[DiscoveryTarget] = []
@@ -567,16 +586,7 @@ class KeystoneRuntime:
                         adopted_provider=lambda: store.adopted,
                     )
                 )
-            targets.extend(
-                DiscoveryTarget(
-                    mac=port.mac,
-                    advertise_ip=port.advertise_ip,
-                    hostname=port.hostname,
-                    info_provider=port.get_discovery_info,
-                    adopted_provider=lambda port=port: port.adopted,
-                )
-                for port in self.aiports
-            )
+            targets.extend(discovery_target(port) for port in self.aiports)
             self.discovery = DiscoveryService(
                 port=self.config.device.discovery_port,
                 targets=targets,
@@ -610,6 +620,13 @@ class KeystoneRuntime:
                 self.config.controller.host,
                 self._aiport_summary(),
             )
+
+    def _aiport_status(self) -> dict[str, Any]:
+        if not self.aiports:
+            return {"enabled": False}
+        status = combined_status(self.aiports)
+        self.managed_aiports.annotate(status)
+        return status
 
     def _aiport_summary(self) -> str:
         return ", ".join(f"{port.hostname}={port.mac}" for port in self.aiports) or "disabled"

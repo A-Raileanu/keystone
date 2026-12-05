@@ -13,19 +13,22 @@ import base64
 import hashlib
 import html
 import json
+import math
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from functools import lru_cache
 from html.parser import HTMLParser
 from importlib import resources
 from ipaddress import ip_address
-from typing import Any
+from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
+from .aiport_net import AddressError
 from .auth import normalize_ip
 from .brand import APP_NAME
 from .history import HistoryStore
@@ -33,6 +36,7 @@ from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+from .web_admin import SESSION_COOKIE, SESSION_SECONDS, DashboardAdmin
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -236,6 +240,21 @@ def _render_dashboard(
     return template.replace("</body>", f"{seed}</body>", 1)
 
 
+class AiPortAdmin(Protocol):
+    """The runtime operations the dashboard exposes behind its change password."""
+
+    def suggest_aiport(self) -> Awaitable[dict[str, Any]]: ...
+
+    def add_aiport(self, hostname: str, advertise_ip: str) -> Awaitable[dict[str, Any]]: ...
+
+    def remove_aiport(self, hostname: str) -> Awaitable[None]: ...
+
+
+# Browsers can't send a custom header cross-site without a CORS preflight this server never
+# grants, so requiring it (plus a SameSite=Strict cookie) stops cross-site form posts.
+CHANGE_HEADER = "X-Keystone-Request"
+
+
 def create_status_app(
     status_provider: Callable[[], dict[str, Any]],
     events_provider: Callable[[], list[dict[str, Any]]] | None = None,
@@ -243,6 +262,8 @@ def create_status_app(
     *,
     history: HistoryStore | None = None,
     allowed_clients: Iterable[str] = (),
+    admin: DashboardAdmin | None = None,
+    aiport_admin: AiPortAdmin | None = None,
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
 
@@ -352,4 +373,116 @@ def create_status_app(
         app.router.add_get("/api/history", api_history)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/metrics", metrics)
+    if admin is not None:
+        _add_change_routes(app, admin, aiport_admin)
     return app
+
+
+async def _json_body(request: web.Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise web.HTTPUnprocessableEntity(text="Expected a JSON object")
+    return body
+
+
+def _add_change_routes(app: web.Application, admin: DashboardAdmin, aiport_admin: AiPortAdmin | None) -> None:
+    """Password-protected change endpoints; viewing routes stay open."""
+
+    def check_same_origin(request: web.Request) -> None:
+        if request.headers.get(CHANGE_HEADER) != "1":
+            raise web.HTTPForbidden(text="Missing request header")
+        origin = request.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != request.host:
+            raise web.HTTPForbidden(text="Cross-origin request")
+
+    def require_session(request: web.Request) -> None:
+        check_same_origin(request)
+        if not admin.session_valid(request.cookies.get(SESSION_COOKIE)):
+            raise web.HTTPUnauthorized(text="Sign in to make changes")
+
+    async def run_change(change: Awaitable[Any], *, status: int = 200) -> web.Response:
+        try:
+            result = await change
+        except (ValueError, AddressError) as exc:
+            return web.json_response({"error": str(exc)}, status=422)
+        except (OSError, RuntimeError) as exc:
+            return web.json_response({"error": str(exc) or type(exc).__name__}, status=409)
+        return web.json_response(result, status=status)
+
+    def signed_in(token: str) -> web.Response:
+        resp = web.json_response({"configured": True, "authenticated": True})
+        resp.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="Strict", path="/", max_age=SESSION_SECONDS)
+        return resp
+
+    async def api_admin(request: web.Request) -> web.Response:
+        authenticated = admin.session_valid(request.cookies.get(SESSION_COOKIE))
+        return web.json_response(
+            {"configured": admin.configured, "authenticated": authenticated}, headers={"Cache-Control": "no-store"}
+        )
+
+    async def api_admin_setup(request: web.Request) -> web.Response:
+        check_same_origin(request)
+        password = (await _json_body(request)).get("password")
+        try:
+            token = await admin.set_initial_password(password if isinstance(password, str) else "")
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=422)
+        return signed_in(token)
+
+    async def api_admin_login(request: web.Request) -> web.Response:
+        check_same_origin(request)
+        password = (await _json_body(request)).get("password")
+        token, retry_after = await admin.login(request.remote, password if isinstance(password, str) else "")
+        if retry_after > 0:
+            return web.json_response(
+                {"error": "Too many attempts; try again shortly"},
+                status=429,
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+        if token is None:
+            return web.json_response({"error": "Wrong password"}, status=401)
+        return signed_in(token)
+
+    async def api_admin_logout(request: web.Request) -> web.Response:
+        check_same_origin(request)
+        admin.logout(request.cookies.get(SESSION_COOKIE))
+        resp = web.json_response({"configured": True, "authenticated": False})
+        resp.del_cookie(SESSION_COOKIE, path="/")
+        return resp
+
+    app.router.add_get("/api/admin", api_admin)
+    app.router.add_post("/api/admin/setup", api_admin_setup)
+    app.router.add_post("/api/admin/login", api_admin_login)
+    app.router.add_post("/api/admin/logout", api_admin_logout)
+    if aiport_admin is None:
+        return
+    ports = aiport_admin
+
+    async def api_aiport_suggest(request: web.Request) -> web.Response:
+        require_session(request)
+        return web.json_response(await ports.suggest_aiport(), headers={"Cache-Control": "no-store"})
+
+    async def api_aiport_add(request: web.Request) -> web.Response:
+        require_session(request)
+        body = await _json_body(request)
+        hostname, advertise_ip = body.get("hostname"), body.get("advertiseIp")
+        if not isinstance(hostname, str) or not isinstance(advertise_ip, str):
+            return web.json_response({"error": "hostname and advertiseIp are required"}, status=422)
+        return await run_change(ports.add_aiport(hostname, advertise_ip), status=201)
+
+    async def api_aiport_remove(request: web.Request) -> web.Response:
+        require_session(request)
+        hostname = request.match_info["hostname"]
+
+        async def remove() -> dict[str, str]:
+            await ports.remove_aiport(hostname)
+            return {"removed": hostname}
+
+        return await run_change(remove())
+
+    app.router.add_get("/api/aiports/suggest", api_aiport_suggest)
+    app.router.add_post("/api/aiports", api_aiport_add)
+    app.router.add_delete("/api/aiports/{hostname}", api_aiport_remove)

@@ -344,7 +344,11 @@ Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi 
 
 UniFi Protect caps how many cameras can pair with one AI Port based on resolution (up to 10× 1080p, or fewer for 2K/4K streams) and requires TCP `443` per AI Port.
 
-**More AI Ports from one install:** give the Keystone host one extra IPv4 address per additional port, then list them under `aiport.extra_ports` in `config.yaml`:
+**More AI Ports from the dashboard:** open the **Virtual AI Port** card, expand **Add an AI Port**, and click **Add AI Port**. Keystone suggests a free address next to its own, checks that nothing on your network answers on it, adds it to the host, and starts the port at once; adopt it in **UniFi Protect → UniFi Devices**. Ports added this way can be removed from the same panel, and Keystone re-adds their addresses after a reboot. The first change asks you to set a dashboard password; viewing the dashboard still needs no login. To reset a forgotten password, delete `<state_dir>/dashboard-admin.json` and restart Keystone.
+
+Adding the address needs Linux, `iproute2`, and the `CAP_NET_ADMIN` capability, which the [Proxmox / Debian installer](#proxmox-lxc-debian-or-ubuntu) grants its service (re-run it on existing installs). Pick an address outside your router's DHCP range. Where Keystone can't add addresses (Docker, Home Assistant OS, macOS), assign the address to the host yourself, then add the port with that address from the dashboard or in `config.yaml`.
+
+**More AI Ports in `config.yaml`:** give the Keystone host one extra IPv4 address per additional port, then list them under `aiport.extra_ports`:
 
 ```yaml
 aiport:
@@ -355,7 +359,9 @@ aiport:
       advertise_ip: 192.0.2.61    # must be assigned to this host
 ```
 
-Restart Keystone and adopt each AI Port in **UniFi Protect → UniFi Devices**. Every port has its own MAC, certificate, and adoption state under `<state_dir>/aiports/<hostname>`, and all ports share one copy of the detection models. The dashboard lists each port with its IP and camera count, and shows which port serves each camera. With extra ports configured, the primary port binds its `advertise_ip` rather than `0.0.0.0`. On a Proxmox LXC, add the extra address as another network device (for example `pct set <ctid> -net1 name=eth1,bridge=vmbr0,ip=192.0.2.61/24`) or as a second address on `eth0`.
+Restart Keystone and adopt each AI Port in **UniFi Protect → UniFi Devices**.
+
+Every port has its own MAC, certificate, and adoption state under `<state_dir>/aiports/<hostname>`, and all ports share one copy of the detection models. The dashboard lists each port with its IP and camera count, and shows which port serves each camera. With extra ports, the primary port binds its `advertise_ip` rather than `0.0.0.0`.
 
 To keep the AI Port off a NAS web UI's port `443`, or to run extra ports in separate containers, use lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs:
 

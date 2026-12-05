@@ -1,25 +1,19 @@
 import type { AiPortSummary } from "@/lib/types"
 
+/** Cameras one emulated UP AI PORT X accepts in Protect. */
+export const AI_PORT_CAMERA_LIMIT = 10
+
 /** What the operator types into the Add AI Port panel. */
 export interface AiPortDraft {
   hostname: string
   ip: string
-  prefix: string
-  /** Proxmox container ID; blank leaves a <ctid> placeholder in the command. */
-  ctid: string
 }
 
-/** Cameras one emulated UP AI PORT X accepts in Protect. */
-export const AI_PORT_CAMERA_LIMIT = 10
-
-export interface AiPortPlan {
-  errors: Partial<Record<keyof AiPortDraft, string>>
+export interface AiPortCheck {
   /** Normalized the way config.py stores it. */
   hostname: string
-  /** Steps are only meaningful once `errors` is empty. */
-  config: { text: string; hint: string }
-  proxmox: string
-  linux: string
+  ip: string
+  errors: Partial<Record<keyof AiPortDraft, string>>
 }
 
 /** Mirrors config.py: the hostname also names <state_dir>/aiports/<hostname>. */
@@ -39,33 +33,14 @@ export function suggestAiPortHostname(ports: AiPortSummary[]): string {
   return `keystone-aiport-${n}`
 }
 
-export function planAiPort(draft: AiPortDraft, ports: AiPortSummary[]): AiPortPlan {
+/** Checks the backend would also make, so mistakes show before anything is sent. */
+export function checkAiPort(draft: AiPortDraft, ports: AiPortSummary[]): AiPortCheck {
   const hostname = draft.hostname.trim().toLowerCase()
   const ip = draft.ip.trim()
-  const prefix = draft.prefix.trim()
-  const ctid = draft.ctid.trim()
-
-  const errors: AiPortPlan["errors"] = {}
+  const errors: AiPortCheck["errors"] = {}
   if (!HOSTNAME_RE.test(hostname)) errors.hostname = "Use 1–63 lowercase letters, digits or hyphens."
   else if (ports.some((p) => p.hostname === hostname)) errors.hostname = "Another AI Port already uses this name."
   if (!isIpv4(ip)) errors.ip = "Enter an IPv4 address, such as 192.0.2.61."
   else if (ports.some((p) => p.advertiseIp === ip)) errors.ip = "Another AI Port already uses this address."
-  if (!/^([1-9]|[12]\d|3[0-2])$/.test(prefix)) errors.prefix = "Use a prefix length from 1 to 32."
-  if (ctid && !/^\d+$/.test(ctid)) errors.ctid = "Container IDs are numbers, such as 102."
-
-  // ports[0] is the primary; anything after it already lives under aiport.extra_ports.
-  const hasExtras = ports.length > 1
-  const text = [...(hasExtras ? [] : ["aiport:", "  extra_ports:"]), `    - hostname: ${hostname}`, `      advertise_ip: ${ip}`]
-  const hint = hasExtras
-    ? "Add this entry at the end of the existing aiport.extra_ports list in config.yaml."
-    : "Add extra_ports under the existing aiport: section of config.yaml."
-  // net0 is the container's main interface; each extra port so far took one more.
-  const nic = Math.max(1, ports.length)
-  return {
-    errors,
-    hostname,
-    config: { text: text.join("\n"), hint },
-    proxmox: `pct set ${ctid || "<ctid>"} -net${nic} name=eth${nic},bridge=vmbr0,ip=${ip}/${prefix}`,
-    linux: `ip addr add ${ip}/${prefix} dev eth0`,
-  }
+  return { hostname, ip, errors }
 }
