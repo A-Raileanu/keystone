@@ -1689,7 +1689,7 @@ async def test_app_stop_orders_control_before_search():
 
     fake = SimpleNamespace(
         discovery=None,
-        aiport=None,
+        aiports=[],
         control=_Closable("control"),
         search=_Closable("search"),
         worker=None,
@@ -1723,7 +1723,7 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
 
     fake = SimpleNamespace(
         discovery=None,
-        aiport=_AiPort(),
+        aiports=[_AiPort()],
         control=None,
         search=None,
         worker=None,
@@ -1737,5 +1737,5 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
         history=_History(),
     )
     await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
-    assert fake.aiport is not None
+    assert len(fake.aiports) == 1
     assert order[0] == "aiport"

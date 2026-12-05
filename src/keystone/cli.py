@@ -534,17 +534,30 @@ def _cmd_announce(args: argparse.Namespace) -> int:
         print("announce: AI Port is disabled in config (aiport.enabled: false)", file=sys.stderr)
         return 1
 
-    specs: list[tuple[str, Path, DeviceConfig | AiPortConfig, str]] = []
+    # (label, state dir, model settings, advertise IP, configured MAC, hostname)
+    specs: list[tuple[str, Path, DeviceConfig | AiPortConfig, str, str, str]] = []
     if args.target in ("all", "aikey") and cfg.device.enabled:
-        specs.append(("AI Key", cfg.state_dir, cfg.device, cfg.device.advertise_ip))
+        specs.append(
+            ("AI Key", cfg.state_dir, cfg.device, cfg.device.advertise_ip, cfg.device.mac, cfg.device.hostname)
+        )
     if args.target in ("all", "aiport") and cfg.aiport.enabled:
-        specs.append(("AI Port", cfg.state_dir / "aiport", cfg.aiport, cfg.effective_aiport_advertise_ip))
+        specs.extend(
+            (
+                f"AI Port {port.hostname}",
+                cfg.state_dir / port.state_subdir,
+                cfg.aiport,
+                port.advertise_ip,
+                port.mac,
+                port.hostname,
+            )
+            for port in cfg.aiport_identities()
+        )
 
     targets: list[tuple[str, DiscoveryTarget]] = []
     missing: list[str] = []
     try:
-        for label, state_dir, dev_cfg, adv_ip in specs:
-            persisted = _read_persisted_device_state(state_dir, dev_cfg.mac)
+        for label, state_dir, dev_cfg, adv_ip, configured_mac, hostname in specs:
+            persisted = _read_persisted_device_state(state_dir, configured_mac)
             if persisted is None:
                 missing.append(f"{label} ({state_dir / 'device-state.json'})")
                 continue
@@ -562,7 +575,7 @@ def _cmd_announce(args: argparse.Namespace) -> int:
                     DiscoveryTarget(
                         mac=mac,
                         advertise_ip=adv_ip,
-                        hostname=dev_cfg.hostname,
+                        hostname=hostname,
                         info_provider=lambda info=info: info,
                         adopted_provider=lambda adopted=adopted: adopted,
                     ),

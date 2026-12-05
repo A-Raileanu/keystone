@@ -32,6 +32,14 @@ aiport:
   restream_tls: false               # Pull paired UniFi cameras from Protect's RTSPS restream (TCP 7441) instead of plain RTSP (7447)
   # bind_host: ""                   # Optional dedicated IP to bind :443 (defaults to device.bind_host)
   # advertise_ip: ""                # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
+  # More virtual AI Ports from this install (10 cameras each), sharing its models. Each needs its own
+  # IPv4 address on this host because Protect adopts AI Ports on TCP 443. With extra ports, the primary
+  # port binds its advertise_ip instead of 0.0.0.0.
+  # extra_ports:
+  #   - hostname: keystone-aiport-2   # Unique; state lives in <state_dir>/aiports/<hostname>
+  #     advertise_ip: 192.0.2.61      # Required: a second address assigned to this host
+  #     # bind_host: 192.0.2.61       # Defaults to advertise_ip
+  #     # mac: ""                     # Auto-generated and persisted if blank
   detector_variant: yolox_m         # yolox_tiny (416px) | yolox_s / yolox_m / yolox_l (640px)
   detector_threads: 2
   detect_fps: 1.0

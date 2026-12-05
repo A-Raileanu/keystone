@@ -1,7 +1,9 @@
+import { AI_PORT_CAMERA_LIMIT } from "@/lib/aiport-draft"
 import { fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AccelerationStatus,
   AiPortStatus,
+  AiPortSummary,
   DetectorInfo,
   InferenceHealth,
   FeedEvent,
@@ -53,6 +55,8 @@ export interface ServiceView {
   error?: string
   /** Heading for `error`: "Last error" (may predate a recovery) or the failing model. */
   errorLabel?: string
+  /** AI Port card only: every port the install runs, primary first. */
+  aiPorts?: AiPortSummary[]
   raw: unknown
 }
 
@@ -619,6 +623,9 @@ function execLabel(provider: string, device: string): string {
 
 /** Consecutive failed jobs after which captions count as failing (matches model health). */
 export const JOB_FAILING_AFTER = 3
+function aiPorts(ap: AiPortStatus): AiPortSummary[] {
+  return Array.isArray(ap.ports) ? ap.ports : []
+}
 
 /**
  * Caption jobs failed in a row. Older runtimes only report lifetime totals, so fall back to
@@ -691,8 +698,15 @@ export function deriveServices(
     raw: status.control ?? {},
   }
 
-  // Virtual AI Port X
+  // Virtual AI Port X (one card for every port the install runs)
   const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const ports = aiPorts(ap)
+  const multiPort = ports.length > 1
+  const portRows: Row[] = ports.map((p) => ({
+    label: str(p.hostname) || "AI Port",
+    value: `${str(p.advertiseIp) || "—"} · ${fmtInt(p.pairedCameras)}/${AI_PORT_CAMERA_LIMIT}`,
+    title: [p.adopted ? "Adopted" : "Not adopted", p.connected ? "connected" : "not connected", `MAC ${str(p.mac) || "—"}`].join(" · "),
+  }))
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
@@ -729,12 +743,13 @@ export function deriveServices(
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Ready to adopt" }),
     headline: ap.enabled ? `${paired.length} camera${paired.length === 1 ? "" : "s"} paired` : undefined,
-    headlineSub: ap.enabled ? str(ap.model) || undefined : undefined,
+    headlineSub: ap.enabled ? [multiPort ? `${ports.length} ports` : "", str(ap.model)].filter(Boolean).join(" · ") || undefined : undefined,
     chips: ap.enabled ? apChips : [],
-    rows: ap.enabled ? [{ label: "MAC", value: str(ap.mac) || "—" }] : [],
+    rows: ap.enabled ? (multiPort ? portRows : [{ label: "MAC", value: str(ap.mac) || "—" }]) : [],
     stats: ap.enabled ? apStats : undefined,
     disabledHint: ap.enabled ? undefined : "aiport.enabled: true",
     error: errorText(ap.lastError),
+    aiPorts: ports,
     raw: (({ pairedCameras: _omit, ...rest }) => rest)(ap),
   }
 
@@ -1120,6 +1135,8 @@ export interface CameraView {
   id: string
   name: string
   showId: boolean
+  /** Serving AI Port hostname; only set when the install runs more than one port. */
+  port: string | null
   resolution: string
   fps: number
   state: "live" | "partial" | "idle"
@@ -1139,6 +1156,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
   const ap = obj<AiPortStatus>(status.aiport)
   if (!ap.enabled) return []
   const paired: PairedCamera[] = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const multiPort = aiPorts(ap).length > 1
   return paired
     .filter((c) => c && typeof c === "object")
     .map((cam) => {
@@ -1185,6 +1203,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         id,
         name,
         showId: Boolean(id) && name !== id,
+        port: multiPort ? str(cam.aiport) || null : null,
         resolution: width && height ? `${width}×${height}` : "—",
         fps: num(cam.fps),
         state: live === channels.length ? "live" : live > 0 ? "partial" : "idle",

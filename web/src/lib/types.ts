@@ -225,10 +225,24 @@ export interface PairedCamera {
   packagesDetected?: number
   vaapiActive?: boolean
   hwaccelBackend?: "vaapi" | "videotoolbox" | null
+  /** Hostname of the AI Port that serves this camera. */
+  aiport?: string
+}
+
+/** One virtual AI Port when the install runs several (aiport.extra_ports). */
+export interface AiPortSummary {
+  hostname?: string
+  advertiseIp?: string
+  mac?: string
+  adopted?: boolean
+  connected?: boolean
+  lastError?: string | null
+  pairedCameras?: number
 }
 
 export interface AiPortStatus {
   enabled?: boolean
+  ports?: AiPortSummary[]
   connected?: boolean
   adopted?: boolean
   model?: string

@@ -13,6 +13,7 @@ import {
 } from "lucide-react"
 import { cn } from "cn"
 
+import { AddAiPort } from "@/components/add-aiport"
 import { CopyButton, CopyJsonButton, focusSheet, KvTree } from "@/components/kv-tree"
 import { ChipList, SoftBadge, StatusBadge, toneText } from "@/components/status"
 import { Progress } from "@/components/ui/progress"
@@ -324,6 +325,9 @@ export function ServiceSheet({
               <div className="space-y-3">
                 <ServiceBody s={s} expanded />
               </div>
+              {s.id === "aiport" && s.tone !== "off" && (
+                <AddAiPort ports={s.aiPorts ?? []} />
+              )}
               <div>
                 <p className="mb-2 text-[13px] font-medium text-muted-foreground">Raw status</p>
                 <div className="rounded-lg border bg-card px-3 py-1.5">

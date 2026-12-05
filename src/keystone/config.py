@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import secrets
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -312,6 +313,36 @@ DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD = 0.20
 DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
 
 
+WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "[::]"})
+_AIPORT_HOSTNAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+@dataclass
+class AiPortInstanceConfig:
+    """One additional virtual AI Port: its own LAN IP, MAC and Protect adoption."""
+
+    hostname: str = ""  # Unique name shown in Protect; also names <state_dir>/aiports/<hostname>
+    advertise_ip: str = ""  # Dedicated LAN IP advertised to Protect (required)
+    bind_host: str = ""  # Bind IP for :443 (defaults to advertise_ip)
+    mac: str = ""  # Auto-generated and persisted under <state_dir>/aiports/<hostname> if blank
+
+
+@dataclass(frozen=True)
+class AiPortIdentity:
+    """Resolved per-port network identity; models and tuning come from the shared aiport config."""
+
+    hostname: str
+    advertise_ip: str
+    bind_host: str
+    mac: str
+    primary: bool
+
+    @property
+    def state_subdir(self) -> str:
+        """State folder under state_dir; the primary keeps the pre-multi-port location."""
+        return "aiport" if self.primary else f"aiports/{self.hostname}"
+
+
 @dataclass
 class AiPortConfig:
     enabled: bool = False
@@ -384,6 +415,9 @@ class AiPortConfig:
     package_clip_min_margin: float = 0.02
     package_scan_interval_seconds: float = 2.0
     package_threads: int = 2
+    # Additional virtual AI Ports (10 cameras each) sharing this install's models; each needs
+    # its own LAN IP because Protect adopts AI Ports on TCP 443.
+    extra_ports: list[AiPortInstanceConfig] = field(default_factory=list)
 
 
 @dataclass
@@ -411,13 +445,43 @@ class Config:
 
     @property
     def effective_aiport_bind_host(self) -> str:
-        """Bind address for the AI Port HTTPS listener (falls back to device.bind_host)."""
-        return (self.aiport.bind_host or self.device.bind_host).strip()
+        """Bind address for the primary AI Port HTTPS listener (falls back to device.bind_host).
+
+        With aiport.extra_ports a wildcard would take :443 on the extra ports' IPs too, so the
+        primary binds its own advertise_ip instead.
+        """
+        bind = (self.aiport.bind_host or self.device.bind_host).strip()
+        if self.aiport.extra_ports and bind in WILDCARD_HOSTS:
+            return self.effective_aiport_advertise_ip
+        return bind
 
     @property
     def effective_aiport_advertise_ip(self) -> str:
         """LAN IP advertised to Protect for the AI Port (falls back to device.advertise_ip)."""
         return (self.aiport.advertise_ip or self.device.advertise_ip).strip()
+
+    def aiport_identities(self) -> list[AiPortIdentity]:
+        """The primary AI Port followed by aiport.extra_ports, in configuration order."""
+        identities = [
+            AiPortIdentity(
+                hostname=self.aiport.hostname,
+                advertise_ip=self.effective_aiport_advertise_ip,
+                bind_host=self.effective_aiport_bind_host,
+                mac=self.aiport.mac,
+                primary=True,
+            )
+        ]
+        identities.extend(
+            AiPortIdentity(
+                hostname=port.hostname,
+                advertise_ip=port.advertise_ip,
+                bind_host=port.bind_host or port.advertise_ip,
+                mac=port.mac,
+                primary=False,
+            )
+            for port in self.aiport.extra_ports
+        )
+        return identities
 
     def resolve_defaults(self) -> Config:
         if isinstance(self.device.enabled, str):
@@ -435,6 +499,7 @@ class Config:
             self.device.mac = normalize_mac(self.device.mac)
         if self.aiport.mac:
             self.aiport.mac = normalize_mac(self.aiport.mac)
+        self.validate_aiport_ports()
         disc_ctrl_port = int(self.device.discovery_controller_port or 0)
         if not 0 <= disc_ctrl_port <= 65535:
             raise ValueError(
@@ -597,6 +662,44 @@ class Config:
         self.validate_aiport_audio()
         self.validate_aiport_package()
         self.validate_enhance()
+
+    def validate_aiport_ports(self) -> None:
+        """Normalize aiport.extra_ports and reject names, IPs or MACs two ports would share."""
+        hostnames = {self.aiport.hostname}
+        ips = {self.effective_aiport_advertise_ip}
+        macs = {self.aiport.mac} - {""}
+        for index, port in enumerate(self.aiport.extra_ports):
+            where = f"aiport.extra_ports[{index}]"
+            port.hostname = port.hostname.strip().lower()
+            port.advertise_ip = port.advertise_ip.strip()
+            port.bind_host = port.bind_host.strip()
+            if not _AIPORT_HOSTNAME_RE.match(port.hostname):
+                raise ValueError(
+                    f"{where}.hostname must be 1-63 lowercase letters, digits or hyphens (got {port.hostname!r})"
+                )
+            if port.hostname in hostnames:
+                raise ValueError(f"{where}.hostname {port.hostname!r} is already used by another AI Port")
+            try:
+                ipaddress.IPv4Address(port.advertise_ip)
+            except ValueError:
+                raise ValueError(
+                    f"{where}.advertise_ip must be this host's dedicated IPv4 address for the port "
+                    f"(got {port.advertise_ip!r})"
+                ) from None
+            if port.advertise_ip in ips:
+                raise ValueError(
+                    f"{where}.advertise_ip {port.advertise_ip} is already used by another AI Port; "
+                    "Protect adopts each AI Port on TCP 443 of its own IP"
+                )
+            if port.bind_host in WILDCARD_HOSTS - {""}:
+                raise ValueError(f"{where}.bind_host must be a specific address, not {port.bind_host}")
+            if port.mac:
+                port.mac = normalize_mac(port.mac)
+                if port.mac in macs:
+                    raise ValueError(f"{where}.mac {port.mac} is already used by another AI Port")
+                macs.add(port.mac)
+            hostnames.add(port.hostname)
+            ips.add(port.advertise_ip)
 
     def validate_aiport_audio(self) -> None:
         """Normalize and validate aiport.audio_vad_*, audio_alarms_*, and flv_audio_header_timeout."""
@@ -837,11 +940,27 @@ def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
     return parsed
 
 
+def _parse_extra_ports(raw: list[Any]) -> list[AiPortInstanceConfig]:
+    known = {f.name for f in fields(AiPortInstanceConfig)}
+    parsed: list[AiPortInstanceConfig] = []
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise ValueError(f"aiport.extra_ports[{index}] must be a mapping")
+        if unknown := sorted(set(entry) - known):
+            raise ValueError(f"aiport.extra_ports[{index}] has unknown key {unknown[0]!r}")
+        parsed.append(AiPortInstanceConfig(**{k: "" if v is None else str(v) for k, v in entry.items()}))
+    return parsed
+
+
 def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
     for key, value in data.items():
         if hasattr(obj, key) and value is not None:
             current = getattr(obj, key)
-            if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
+            if isinstance(obj, AiPortConfig) and key == "extra_ports":
+                if not isinstance(value, list):
+                    raise ValueError("aiport.extra_ports must be a list")
+                setattr(obj, key, _parse_extra_ports(value))
+            elif isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
                 setattr(obj, key, _parse_cameras(value))
             elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
                 setattr(obj, key, _parse_vehicles(value))

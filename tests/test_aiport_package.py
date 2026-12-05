@@ -911,6 +911,10 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
 
     class _RecordingAiPort:
         mac = "02AABBCCDDEE"
+        hostname = "keystone-aiport"
+        advertise_ip = "127.0.0.1"
+        detector = audio_vad = audio_classifier = package_detector = None
+        _protect_camera_names: dict[str, str] = {}
 
         def __init__(self, config: Config, **kwargs: Any) -> None:
             captured.append(kwargs.get("embedder"))
@@ -921,8 +925,8 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
         async def wait_for_detection_idle(self) -> None:
             return None
 
-        async def stop(self) -> None:
-            return None
+        async def stop(self) -> bool:
+            return True
 
         def get_discovery_info(self) -> dict[str, Any]:
             return {}
@@ -977,7 +981,8 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
         rt = KeystoneRuntime(cfg, embedder=fake_emb)  # type: ignore[arg-type]
         await rt.start()
         try:
-            assert rt.worker.wait_for_live_detection == rt.aiport.wait_for_detection_idle
+            # The AI Key worker waits for live detection on every AI Port.
+            assert rt.worker.wait_for_live_detection == rt._wait_for_aiport_detection_idle
             assert captured[-1] is (fake_emb if emb_enabled else None)
         finally:
             await rt.stop()

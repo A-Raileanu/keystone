@@ -342,7 +342,22 @@ Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi 
 <details>
 <summary>Scaling beyond one AI Port (multiple LAN IPs / avoiding host port 443)</summary>
 
-UniFi Protect caps how many cameras can pair with one AI Port based on resolution (up to 10× 1080p, or fewer for 2K/4K streams) and requires TCP `443` per AI Port. To add more virtual AI Ports — or keep the AI Port off a NAS web UI's port `443` — run lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs:
+UniFi Protect caps how many cameras can pair with one AI Port based on resolution (up to 10× 1080p, or fewer for 2K/4K streams) and requires TCP `443` per AI Port.
+
+**More AI Ports from one install:** give the Keystone host one extra IPv4 address per additional port, then list them under `aiport.extra_ports` in `config.yaml`:
+
+```yaml
+aiport:
+  enabled: true
+  advertise_ip: 192.0.2.60        # primary AI Port
+  extra_ports:
+    - hostname: keystone-aiport-2
+      advertise_ip: 192.0.2.61    # must be assigned to this host
+```
+
+Restart Keystone and adopt each AI Port in **UniFi Protect → UniFi Devices**. Every port has its own MAC, certificate, and adoption state under `<state_dir>/aiports/<hostname>`, and all ports share one copy of the detection models. The dashboard lists each port with its IP and camera count, and shows which port serves each camera. With extra ports configured, the primary port binds its `advertise_ip` rather than `0.0.0.0`. On a Proxmox LXC, add the extra address as another network device (for example `pct set <ctid> -net1 name=eth1,bridge=vmbr0,ip=192.0.2.61/24`) or as a second address on `eth0`.
+
+To keep the AI Port off a NAS web UI's port `443`, or to run extra ports in separate containers, use lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs:
 
 - **No extra PostgreSQL, AI Key, or CLIP RAM:** Setting `KEYSTONE_DEVICE_ENABLED=false` disables the virtual AI Key, search database sync, CLIP embeddings, and VLM worker on the extra container so it only runs the virtual AI Port (`~0.5 GB RAM` plus optional `KEYSTONE_FACES_ENABLED` / `KEYSTONE_LPR_ENABLED`). Your primary Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console.
 - **Docker `macvlan` (recommended):** Use [docker-compose.aiport.yml](docker-compose.aiport.yml) to give each extra AI Port its own LAN IP on a physical NIC (`KEYSTONE_AIPORT_PARENT_IFACE`, `KEYSTONE_AIPORT_SUBNET`, `KEYSTONE_AIPORT_GATEWAY`, `KEYSTONE_AIPORT_IP`). Each container gets its own `:443` and automatic UDP `10001` LAN discovery. *(Linux `macvlan` containers cannot talk directly to the Docker host IP without a macvlan shim, which is fine for AI-Port-only containers because they only connect to Protect and your cameras.)*

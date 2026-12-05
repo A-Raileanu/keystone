@@ -437,9 +437,6 @@ async def test_worker_record_activity_populates_camera_name_and_runtime_merges(t
 
     # The runtime reads both sources from their shared archive.
     runtime.worker = worker
-    runtime.aiport = SimpleNamespace(  # type: ignore[assignment]
-        status=lambda: {"enabled": True, "connected": True, "pairedCameras": []},
-    )
     runtime.history.record({
         "kind": "audio", "cameraId": "021122334402", "cameraName": "Driveway East",
         "timestamp": base + 2500,

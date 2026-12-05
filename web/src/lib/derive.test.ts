@@ -560,6 +560,52 @@ describe("cameras", () => {
     ])
   })
 
+  it("names the serving AI Port only when the install runs several", () => {
+    const pairedCameras = [
+      { deviceId: "021122334401", aiport: "keystone-aiport" },
+      { deviceId: "021122334402", aiport: "keystone-aiport-2" },
+    ]
+    const single = deriveCameras({
+      aiport: { enabled: true, pairedCameras, ports: [{ hostname: "keystone-aiport" }] },
+    })
+    expect(single.map((cam) => cam.port)).toEqual([null, null])
+
+    const multi = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras,
+        ports: [{ hostname: "keystone-aiport" }, { hostname: "keystone-aiport-2" }],
+      },
+    })
+    expect(multi.map((cam) => cam.port)).toEqual(["keystone-aiport", "keystone-aiport-2"])
+  })
+
+  it("lists each AI Port with its IP and camera count on the service card", () => {
+    const multi: KeystoneStatus = {
+      aiport: {
+        enabled: true,
+        model: "UP AI PORT X",
+        mac: "021122334400",
+        pairedCameras: [{ deviceId: "a" }, { deviceId: "b" }, { deviceId: "c" }],
+        ports: [
+          { hostname: "keystone-aiport", advertiseIp: "192.0.2.60", mac: "021122334400", adopted: true, connected: true, pairedCameras: 2 },
+          { hostname: "keystone-aiport-2", advertiseIp: "192.0.2.61", mac: "021122334499", adopted: false, connected: false, pairedCameras: 1 },
+        ],
+      },
+    }
+    const card = service("aiport", multi, [])!
+    expect(card.headlineSub).toBe("2 ports · UP AI PORT X")
+    expect(card.aiPorts?.map((p) => p.hostname)).toEqual(["keystone-aiport", "keystone-aiport-2"])
+    expect(card.rows).toMatchObject([
+      { label: "keystone-aiport", value: "192.0.2.60 · 2/10" },
+      { label: "keystone-aiport-2", value: "192.0.2.61 · 1/10", title: "Not adopted · not connected · MAC 021122334499" },
+    ])
+
+    const single = service("aiport", { aiport: { ...multi.aiport, ports: [multi.aiport!.ports![0]] } }, [])!
+    expect(single.headlineSub).toBe("UP AI PORT X")
+    expect(single.rows).toEqual([{ label: "MAC", value: "021122334400" }])
+  })
+
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {
     const cameras = deriveCameras({
       aiport: {

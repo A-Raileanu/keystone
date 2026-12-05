@@ -20,8 +20,8 @@ import sys
 import time
 import uuid
 import zlib
-from collections import deque
-from collections.abc import Callable, Iterator
+from collections import Counter, deque
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,7 +71,7 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import PROTECT_API_PORT, Config
+from .config import PROTECT_API_PORT, AiPortIdentity, Config
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
@@ -455,8 +455,12 @@ class AiPortService:
         package_detector: DFinePackageDetector | None = None,
         history: HistoryStore | None = None,
         on_reset: Callable[[], None] | None = None,
+        identity: AiPortIdentity | None = None,
+        camera_names: dict[str, str] | None = None,
     ) -> None:
         self.config = config
+        # Network identity of this port; extra ports share the models passed in above.
+        self.identity = identity or config.aiport_identities()[0]
         self.history = history
         self.on_reset = on_reset
         # Shared with the AI Key worker (no duplicate model weights in RAM).
@@ -464,8 +468,8 @@ class AiPortService:
         self.lpr = lpr
         self.embedder = embedder
         self.expected_fingerprint = expected_fingerprint
-        self.state_dir = config.state_dir / "aiport"
-        self.store = DeviceStateStore(self.state_dir, config.aiport.mac)
+        self.state_dir = config.state_dir / self.identity.state_subdir
+        self.store = DeviceStateStore(self.state_dir, self.identity.mac)
         if not self.store.state.get("device_id"):
             self.store.state["device_id"] = str(uuid.uuid4())
             self.store.save()
@@ -531,7 +535,9 @@ class AiPortService:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
-        self._protect_camera_names: dict[str, str] = {}
+        # Protect display names keyed by camera MAC. Extra ports share the primary's dict, and
+        # only the primary polls Protect for it.
+        self._protect_camera_names: dict[str, str] = {} if camera_names is None else camera_names
         self._state_epoch = 0
         self._adoption_generation = 0
         self._resetting = False
@@ -580,7 +586,8 @@ class AiPortService:
             name = (alias and alias.name) or camera.get("name")
             if isinstance(name, str):
                 names[_camera_key(camera["mac"])] = name.strip()
-        self._protect_camera_names = names
+        self._protect_camera_names.clear()
+        self._protect_camera_names.update(names)
 
     async def _camera_names_loop(self) -> None:
         """Refresh display names off the pairing path; the stream-control RPCs carry only MACs."""
@@ -631,11 +638,15 @@ class AiPortService:
         )
     @property
     def bind_host(self) -> str:
-        return self.config.effective_aiport_bind_host or "0.0.0.0"
+        return self.identity.bind_host or "0.0.0.0"
 
     @property
     def advertise_ip(self) -> str:
-        return self.config.effective_aiport_advertise_ip
+        return self.identity.advertise_ip
+
+    @property
+    def hostname(self) -> str:
+        return self.identity.hostname
 
     @property
     def mac(self) -> str:
@@ -685,6 +696,8 @@ class AiPortService:
     def status(self) -> dict[str, Any]:
         return {
             "enabled": True,
+            "hostname": self.hostname,
+            "advertiseIp": self.advertise_ip,
             "model": self.config.aiport.model,
             "sysid": self.config.aiport.sysid,
             "mac": self.mac,
@@ -949,7 +962,7 @@ class AiPortService:
     async def _http_status(self, request: web.Request) -> web.Response:
         return web.json_response(
             {
-                "name": self.config.aiport.hostname,
+                "name": self.hostname,
                 "mac": self.mac,
                 "model": self.config.aiport.model,
                 "sysid": self.config.aiport.sysid,
@@ -1087,7 +1100,7 @@ class AiPortService:
                 port,
             )
         try:
-            if port == 443:
+            if port == 443 and self.identity.primary:
                 sockets = activated_sockets(AIPORT_SOCKET)
             if sockets:
                 for sock in sockets:
@@ -1125,7 +1138,8 @@ class AiPortService:
                 raise OSError(exc.errno, msg) from exc
             raise
         LOG.info(
-            "AI Port management %s listening on %s:%d (MAC=%s, IP=%s, model=%s)",
+            "AI Port %s management %s listening on %s:%d (MAC=%s, IP=%s, model=%s)",
+            self.hostname,
             "HTTPS" if self._server_ssl else "HTTP",
             self.bind_host,
             self.config.aiport.mgmt_port,
@@ -1151,7 +1165,7 @@ class AiPortService:
             timeout=aiohttp.ClientTimeout(total=20, sock_connect=10),
         )
         self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
-        if self.config.controller.api_key:
+        if self.config.controller.api_key and self.identity.primary:
             self._camera_names_task = asyncio.create_task(
                 self._camera_names_loop(), name="keystone-aiport-camera-names"
             )
@@ -1325,7 +1339,7 @@ class AiPortService:
                     "ip": self.advertise_ip,
                     "mac": self.mac,
                     "model": self.config.aiport.model,
-                    "name": self.config.aiport.hostname,
+                    "name": self.hostname,
                     "protocolVersion": 67,
                     "rebootTimeoutSec": 30,
                     "semver": self.config.aiport.firmware_version,
@@ -3311,3 +3325,38 @@ class AiPortService:
             await asyncio.sleep(backoff)
             if frames_this_run == 0:
                 backoff = min(15.0, backoff * 2)
+
+
+_ALL_STATUS_KEYS = ("adopted", "connected", "authenticated")
+_SUMMED_STATUS_KEYS = ("connections", "totalSmartEvents", "totalAudioEvents", "totalFaces", "totalPlates")
+_PORT_SUMMARY_KEYS = ("hostname", "advertiseIp", "mac", "adopted", "connected", "lastError")
+
+
+def combined_status(ports: Sequence[AiPortService]) -> dict[str, Any]:
+    """One status for every AI Port: shared settings from the first, per-port fields combined.
+
+    Paired cameras carry the hostname of the port that serves them and ``ports`` lists each
+    port's identity and adoption state.
+    """
+    statuses = [port.status() for port in ports]
+    merged = dict(statuses[0])
+    for key in _ALL_STATUS_KEYS:
+        merged[key] = all(s[key] for s in statuses)
+    merged["lastError"] = next(
+        (f"{s['hostname']}: {s['lastError']}" for s in statuses if s["lastError"]), None
+    )
+    for key in _SUMMED_STATUS_KEYS:
+        merged[key] = sum(s[key] for s in statuses)
+    merged["audioEventsByType"] = dict(sum((Counter(s["audioEventsByType"]) for s in statuses), Counter()))
+    merged["packageDetection"] = {
+        **statuses[0]["packageDetection"],
+        "totalPackages": sum(s["packageDetection"]["totalPackages"] for s in statuses),
+    }
+    merged["pairedCameras"] = [
+        {**cam, "aiport": s["hostname"]} for s in statuses for cam in s["pairedCameras"]
+    ]
+    merged["ports"] = [
+        {key: s[key] for key in _PORT_SUMMARY_KEYS} | {"pairedCameras": len(s["pairedCameras"])}
+        for s in statuses
+    ]
+    return merged

@@ -10,7 +10,7 @@ from typing import Any
 from aiohttp import web
 
 from .acceleration import acceleration_diagnostics
-from .aiport import AiPortService
+from .aiport import AiPortService, combined_status
 from .brand import APP_NAME, APP_VERSION
 from .config import Config
 from .control import ControlService, DeviceStateStore
@@ -106,10 +106,16 @@ class KeystoneRuntime:
         self.control: ControlService | None = None
         self.worker: WorkerService | None = None
         self.search: SearchService | None = None
-        self.aiport: AiPortService | None = None
+        # Primary AI Port first, then aiport.extra_ports.
+        self.aiports: list[AiPortService] = []
         self.discovery: DiscoveryService | None = None
         self._mgmt_runner: web.AppRunner | None = None
         self._web_runner: web.AppRunner | None = None
+
+    @property
+    def aiport(self) -> AiPortService | None:
+        """The primary AI Port, which owns the shared detectors."""
+        return self.aiports[0] if self.aiports else None
 
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
@@ -152,7 +158,7 @@ class KeystoneRuntime:
                     else {"ready": False, "supported": False}
                 ),
             },
-            "aiport": self.aiport.status() if self.aiport else {"enabled": False},
+            "aiport": combined_status(self.aiports) if self.aiports else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
@@ -260,8 +266,8 @@ class KeystoneRuntime:
 
     def _live_activity(self) -> list[dict[str, Any]]:
         items = list(self.worker.recent_activity) if self.worker else []
-        if self.aiport:
-            items.extend(self.aiport.recent_activity)
+        for port in self.aiports:
+            items.extend(port.recent_activity)
         items.sort(key=lambda item: item.get("timestamp", 0), reverse=True)
         return items[:ACTIVITY_MAX_ITEMS]
 
@@ -519,19 +525,34 @@ class KeystoneRuntime:
                 if self.discovery is not None:
                     self.discovery.ensure_unicast_announce_loop()
 
-            self.aiport = AiPortService(
-                self.config,
-                expected_fingerprint=control_fp,
-                history=self.history,
-                face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
-                lpr=self.lpr,  # shared instance: zero duplicate model RAM
-                embedder=self.embedder if self.config.embeddings.enabled else None,
-                on_reset=_on_aiport_reset,
+            shared: dict[str, Any] = {
+                "expected_fingerprint": control_fp,
+                "history": self.history,
+                "face_recognizer": self.faces,  # shared instance: zero duplicate model RAM
+                "lpr": self.lpr,  # shared instance: zero duplicate model RAM
+                "embedder": self.embedder if self.config.embeddings.enabled else None,
+                "on_reset": _on_aiport_reset,
+            }
+            primary_identity, *extra_identities = self.config.aiport_identities()
+            primary = AiPortService(self.config, identity=primary_identity, **shared)
+            # Extra ports reuse the primary's detectors and Protect camera names, so each model
+            # is loaded once and Protect is polled once.
+            shared.update(
+                detector=primary.detector,
+                audio_vad=primary.audio_vad,
+                audio_classifier=primary.audio_classifier,
+                package_detector=primary.package_detector,
+                camera_names=primary._protect_camera_names,
             )
+            self.aiports = [primary] + [
+                AiPortService(self.config, identity=identity, **shared) for identity in extra_identities
+            ]
             if self.worker is not None:
-                self.worker.detector = getattr(self.aiport, "detector", None)
-                self.worker.wait_for_live_detection = self.aiport.wait_for_detection_idle
-            await self.aiport.start()
+                self.worker.detector = getattr(primary, "detector", None)
+                self.worker.wait_for_live_detection = self._wait_for_aiport_detection_idle
+            # The primary warms the shared detector; the extra ports then start together.
+            await primary.start()
+            await asyncio.gather(*(port.start() for port in self.aiports[1:]))
 
         if self.config.device.discovery_enabled:
             targets: list[DiscoveryTarget] = []
@@ -546,17 +567,16 @@ class KeystoneRuntime:
                         adopted_provider=lambda: store.adopted,
                     )
                 )
-            if self.aiport is not None:
-                aiport = self.aiport
-                targets.append(
-                    DiscoveryTarget(
-                        mac=aiport.mac,
-                        advertise_ip=aiport.advertise_ip,
-                        hostname=self.config.aiport.hostname,
-                        info_provider=aiport.get_discovery_info,
-                        adopted_provider=lambda: aiport.adopted,
-                    )
+            targets.extend(
+                DiscoveryTarget(
+                    mac=port.mac,
+                    advertise_ip=port.advertise_ip,
+                    hostname=port.hostname,
+                    info_provider=port.get_discovery_info,
+                    adopted_provider=lambda port=port: port.adopted,
                 )
+                for port in self.aiports
+            )
             self.discovery = DiscoveryService(
                 port=self.config.device.discovery_port,
                 targets=targets,
@@ -579,7 +599,7 @@ class KeystoneRuntime:
                 self.config.device.advertise_ip,
                 self.config.controller.host,
                 self.store.adopted,
-                self.aiport.mac if self.aiport else "disabled",
+                self._aiport_summary(),
             )
         else:
             LOG.info(
@@ -588,18 +608,24 @@ class KeystoneRuntime:
                 APP_VERSION,
                 self.config.effective_aiport_advertise_ip,
                 self.config.controller.host,
-                self.aiport.mac if self.aiport else "disabled",
+                self._aiport_summary(),
             )
 
+    def _aiport_summary(self) -> str:
+        return ", ".join(f"{port.hostname}={port.mac}" for port in self.aiports) or "disabled"
+
+    async def _wait_for_aiport_detection_idle(self) -> None:
+        for port in self.aiports:
+            await port.wait_for_detection_idle()
+
     async def stop(self) -> None:
-        aiport_cleanup_ok = True
         if self.discovery is not None:
             await self.discovery.stop()
             self.discovery = None
-        if self.aiport is not None:
-            aiport_cleanup_ok = await self.aiport.stop()
-            if aiport_cleanup_ok:
-                self.aiport = None
+        # Keep ports whose camera cleanup failed so a later stop() can retry them.
+        stopped = await asyncio.gather(*(port.stop() for port in self.aiports))
+        self.aiports = [port for port, ok in zip(self.aiports, stopped, strict=True) if not ok]
+        aiport_cleanup_ok = not self.aiports
         # Stop control first: its adoption/reset callbacks must be drained before the
         # final search stop, or a queued callback can recreate the search task.
         if self.control is not None:

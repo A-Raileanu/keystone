@@ -150,7 +150,11 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                       </Tooltip>
                       <div className="min-w-0">
                         <p className="truncate font-medium">{cam.name}</p>
-                        {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
+                        {(cam.showId || cam.port) && (
+                          <p className="truncate font-mono text-[11px] text-muted-foreground" title={cam.port ? `Served by AI Port ${cam.port}` : undefined}>
+                            {[cam.showId ? cam.id : "", cam.port ?? ""].filter(Boolean).join(" · ")}
+                          </p>
+                        )}
                       </div>
                     </div>
                   </TableCell>
