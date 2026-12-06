@@ -287,7 +287,7 @@ def _cmd_faces_import_protect(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_faces_suggest_protect(cfg: Config, args: argparse.Namespace, recognizer) -> int:
-    from .protect_faces import find_misfiled, suggest_unnamed
+    from .protect_faces import apply_suggestions, find_misfiled, suggest_unnamed
 
     gallery = recognizer.gallery
     gallery.sync()
@@ -304,7 +304,10 @@ def _cmd_faces_suggest_protect(cfg: Config, args: argparse.Namespace, recognizer
     async def work(client):
         unnamed = await suggest_unnamed(client, score_crop, per_group=args.per_group, **thresholds)
         misfiled = await find_misfiled(client, score_crop, Path(gallery.gallery_dir), **thresholds)
-        return {"unnamed": unnamed, "misfiled": misfiled}
+        report = {"unnamed": unnamed, "misfiled": misfiled}
+        if args.apply:
+            report["applied"] = await apply_suggestions(client, report)
+        return report
 
     code, report = _run_protect_faces(cfg, args, work)
     if code:
@@ -326,7 +329,11 @@ def _cmd_faces_suggest_protect(cfg: Config, args: argparse.Namespace, recognizer
             f"  filed as {m['filedAs']:<22} looks like {m['looksLike']} "
             f"({m['score']:.2f} vs {m['ownScore']:.2f})  {base}/proxy/protect/api/thumbnails/{m['croppedId']}"
         )
-    print("Nothing was changed in Protect.")
+    if args.apply:
+        applied = report["applied"]
+        print(f"Applied in Protect: merged {applied['merged']} groups, moved {applied['moved']} faces.")
+    else:
+        print("Nothing was changed in Protect. Review the links, then rerun with --apply.")
     return 0
 
 
@@ -819,11 +826,16 @@ def main(argv: list[str] | None = None) -> int:
     fp.add_argument("--json", action="store_true", help="Emit JSON")
     fp = faces_sub.add_parser(
         "suggest-protect",
-        help="Suggest names for Protect's unnamed face groups and flag misfiled faces (read-only)",
+        help="Suggest names for Protect's unnamed face groups and flag misfiled faces",
     )
     fp.add_argument("-c", "--config", default=None, help="Path to YAML config file")
     fp.add_argument("--username", default=None, help="UniFi OS local user, as for import-protect")
     fp.add_argument("--per-group", type=int, default=5, help="Faces scored per unnamed group")
+    fp.add_argument(
+        "--apply",
+        action="store_true",
+        help="Merge the suggested groups and move misfiled faces in Protect (needs Protect edit rights)",
+    )
     fp.add_argument("--json", action="store_true", help="Emit JSON")
     fp = faces_sub.add_parser("test", help="Detect and match faces in images or video files")
     fp.add_argument("paths", nargs="+", help="Image (.jpg/.png/.webp) or video (.mp4) files")

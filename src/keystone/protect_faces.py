@@ -11,8 +11,10 @@ user (cookie session) and reads the same private endpoints the Protect web UI us
 The best crops (by Protect's ``qualityScore``) land in ``<gallery_dir>/<Name>/protect-<id>.jpg``,
 which the running service picks up on its next gallery refresh.
 
-Suggestions score crops against that gallery and never write to Protect: unnamed groups get a
-likely name, and faces Protect filed under one person that match another are flagged.
+Suggestions score crops against that gallery: unnamed groups get a likely name, and faces Protect
+filed under one person that match another are flagged. Only when asked, they are applied with the
+web UI's own calls: ``recognition/v2/merge-group`` folds an unnamed group into the named person and
+``recognition/face/assign-group`` moves a single face (by ``objectId``) to the right person.
 """
 
 from __future__ import annotations
@@ -43,21 +45,25 @@ def person_dir_name(name: str) -> str | None:
     return cleaned or None
 
 
+def _thumbnails(events: Iterable[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+    for event in events:
+        yield from (event.get("metadata") or {}).get("detectedThumbnails") or []
+
+
 def best_face_crops(events: Iterable[dict[str, Any]], group_id: str) -> list[str]:
     """Return ``croppedId``s of this person's faces, best Protect quality first, deduplicated."""
     label = f"group:{group_id}"
     scored: dict[str, float] = {}
-    for event in events:
-        for thumb in (event.get("metadata") or {}).get("detectedThumbnails") or []:
-            cropped_id = thumb.get("croppedId")
-            if thumb.get("type") != "face" or not isinstance(cropped_id, str):
-                continue
-            group = thumb.get("group") or {}
-            if label not in (thumb.get("labels") or []) and group.get("id") != group_id:
-                continue
-            attributes = thumb.get("attributes") or {}
-            score = attributes.get("qualityScore", thumb.get("confidence", 0))
-            scored[cropped_id] = max(float(score or 0), scored.get(cropped_id, 0.0))
+    for thumb in _thumbnails(events):
+        cropped_id = thumb.get("croppedId")
+        if thumb.get("type") != "face" or not isinstance(cropped_id, str):
+            continue
+        group = thumb.get("group") or {}
+        if label not in (thumb.get("labels") or []) and group.get("id") != group_id:
+            continue
+        attributes = thumb.get("attributes") or {}
+        score = attributes.get("qualityScore", thumb.get("confidence", 0))
+        scored[cropped_id] = max(float(score or 0), scored.get(cropped_id, 0.0))
     return sorted(scored, key=lambda cid: -scored[cid])
 
 
@@ -68,6 +74,7 @@ class ProtectFacesClient:
         self._session = session
         self._base = base_url.rstrip("/")
         self._ssl = ssl
+        self._csrf = ""
 
     async def _get(self, path: str, params: Any = None) -> aiohttp.ClientResponse:
         response = await self._session.get(
@@ -86,6 +93,26 @@ class ProtectFacesClient:
             if response.status in (401, 403):
                 raise PermissionError("UniFi OS rejected the username or password")
             response.raise_for_status()
+            self._csrf = response.headers.get("X-CSRF-Token", "")
+
+    async def _post(self, path: str, body: dict[str, Any]) -> None:
+        async with self._session.post(
+            f"{self._base}{PROTECT_API}{path}",
+            json=body,
+            headers={"X-CSRF-Token": self._csrf} if self._csrf else None,
+            ssl=self._ssl,
+            allow_redirects=False,
+        ) as response:
+            if response.status in (401, 403):
+                raise PermissionError("UniFi OS refused the change; the user needs Protect edit rights")
+            response.raise_for_status()
+            self._csrf = response.headers.get("X-Updated-CSRF-Token", self._csrf)
+
+    async def merge_groups(self, from_group_ids: list[str], to_group_id: str) -> None:
+        await self._post("/recognition/v2/merge-group", {"fromGroupIds": from_group_ids, "toGroupId": to_group_id})
+
+    async def move_faces(self, object_ids: list[str], to_group_id: str) -> None:
+        await self._post("/recognition/face/assign-group", {"objectIds": object_ids, "groupId": to_group_id})
 
     async def face_groups(self, labels: str = "") -> list[dict[str, Any]]:
         """All face groups matching ``labels`` (``groupType:known`` for named people)."""
@@ -243,11 +270,9 @@ async def find_misfiled(
         if folder is None:
             continue
         imported = {p.stem.removeprefix(FILE_PREFIX) for p in (gallery_dir / folder).glob(f"{FILE_PREFIX}*.jpg")}
-        crops = [
-            cid
-            for cid in best_face_crops(await client.face_events(person["id"]), person["id"])
-            if cid not in imported
-        ][:per_person]
+        events = await client.face_events(person["id"])
+        object_ids = {t.get("croppedId"): t.get("objectId") for t in _thumbnails(events)}
+        crops = [cid for cid in best_face_crops(events, person["id"]) if cid not in imported][:per_person]
         for cropped_id, scores in await _score_crops(client, score_crop, crops):
             best_name, best_score = scores[0]
             own = next((score for name, score in scores if name == folder), 0.0)
@@ -257,9 +282,34 @@ async def find_misfiled(
                         "groupId": person["id"],
                         "filedAs": folder,
                         "croppedId": cropped_id,
+                        "objectId": object_ids.get(cropped_id),
                         "looksLike": best_name,
                         "score": round(best_score, 3),
                         "ownScore": round(own, 3),
                     }
                 )
     return misfiled
+
+
+async def apply_suggestions(client: ProtectFacesClient, report: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    """Merge suggested unnamed groups into their person and move misfiled faces; return counts."""
+    person_ids = {person_dir_name(p["name"]): p["id"] for p in await client.known_people()}
+
+    def by_person(items: list[dict[str, Any]], name_key: str, id_key: str) -> dict[str, list[str]]:
+        grouped: dict[str, list[str]] = {}
+        for item in items:
+            target = person_ids.get(item[name_key])
+            if target and item.get(id_key):
+                grouped.setdefault(target, []).append(item[id_key])
+        return grouped
+
+    merges = by_person(report["unnamed"], "name", "groupId")
+    moves = by_person(report["misfiled"], "looksLike", "objectId")
+    for target, group_ids in merges.items():
+        await client.merge_groups(group_ids, target)
+    for target, object_ids in moves.items():
+        await client.move_faces(object_ids, target)
+    return {
+        "merged": sum(len(ids) for ids in merges.values()),
+        "moved": sum(len(ids) for ids in moves.values()),
+    }
