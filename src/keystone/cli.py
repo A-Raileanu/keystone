@@ -203,10 +203,16 @@ def _gallery_report(recognizer) -> dict:
     return report
 
 
-async def _import_protect_faces(cfg: Config, username: str, password: str, args: argparse.Namespace) -> dict:
+def _protect_base_url(cfg: Config) -> str:
+    host = cfg.controller.host.strip("[]")
+    return f"https://[{host}]" if ":" in host else f"https://{host}"
+
+
+async def _with_protect_session(cfg: Config, username: str, password: str, work):
+    """Sign in to UniFi OS (pinned TLS, cookie session) and run ``work(client)``."""
     import aiohttp
 
-    from .protect_faces import ProtectFacesClient, import_known_faces
+    from .protect_faces import ProtectFacesClient
 
     host = cfg.controller.host.strip("[]")
     digest, _ = load_or_pin_fingerprint(
@@ -217,21 +223,19 @@ async def _import_protect_faces(cfg: Config, username: str, password: str, args:
         configured_fingerprint=cfg.controller.api_fingerprint,
         auto_pin=cfg.controller.auto_pin_tls,
     )
-    netloc = f"[{host}]" if ":" in host else host
     async with aiohttp.ClientSession(
         cookie_jar=aiohttp.CookieJar(unsafe=True),  # UniFi OS is usually reached by IP
         timeout=aiohttp.ClientTimeout(total=30),
     ) as session:
         client = ProtectFacesClient(
-            session, f"https://{netloc}:{PROTECT_API_PORT}", aiohttp.Fingerprint(bytes.fromhex(digest))
+            session, f"{_protect_base_url(cfg)}:{PROTECT_API_PORT}", aiohttp.Fingerprint(bytes.fromhex(digest))
         )
         await client.login(username, password)
-        return await import_known_faces(
-            client, Path(cfg.faces.gallery_dir), per_person=args.per_person, dry_run=args.dry_run
-        )
+        return await work(client)
 
 
-def _cmd_faces_import_protect(cfg: Config, args: argparse.Namespace) -> int:
+def _run_protect_faces(cfg: Config, args: argparse.Namespace, work):
+    """Resolve UniFi OS credentials and run ``work``; return (exit code, result)."""
     import getpass
 
     username = args.username or os.environ.get(env_var("PROTECT_USERNAME"), "")
@@ -246,12 +250,26 @@ def _cmd_faces_import_protect(cfg: Config, args: argparse.Namespace) -> int:
             "or run interactively.",
             file=sys.stderr,
         )
-        return 2
+        return 2, None
     try:
-        summary = asyncio.run(_import_protect_faces(cfg, username, password, args))
+        return 0, asyncio.run(_with_protect_session(cfg, username, password, work))
     except PermissionError as exc:
         print(str(exc), file=sys.stderr)
-        return 1
+        return 1, None
+
+
+def _cmd_faces_import_protect(cfg: Config, args: argparse.Namespace) -> int:
+    from .protect_faces import import_known_faces
+
+    code, summary = _run_protect_faces(
+        cfg,
+        args,
+        lambda client: import_known_faces(
+            client, Path(cfg.faces.gallery_dir), per_person=args.per_person, dry_run=args.dry_run
+        ),
+    )
+    if code:
+        return code
     if args.json:
         print(json.dumps(summary, indent=2))
         return 0
@@ -268,6 +286,50 @@ def _cmd_faces_import_protect(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_faces_suggest_protect(cfg: Config, args: argparse.Namespace, recognizer) -> int:
+    from .protect_faces import find_misfiled, suggest_unnamed
+
+    gallery = recognizer.gallery
+    gallery.sync()
+    if not gallery.people:
+        print(f"The gallery in {cfg.faces.gallery_dir} is empty; run 'faces import-protect' first.", file=sys.stderr)
+        return 1
+
+    def score_crop(data: bytes) -> list[tuple[str, float]] | None:
+        embedding = gallery.embed_reference(data)[0]
+        return None if embedding is None else [(s.name, s.score) for s in gallery.score(embedding)]
+
+    thresholds = {"min_similarity": cfg.faces.min_similarity, "min_margin": cfg.faces.min_margin}
+
+    async def work(client):
+        unnamed = await suggest_unnamed(client, score_crop, per_group=args.per_group, **thresholds)
+        misfiled = await find_misfiled(client, score_crop, Path(gallery.gallery_dir), **thresholds)
+        return {"unnamed": unnamed, "misfiled": misfiled}
+
+    code, report = _run_protect_faces(cfg, args, work)
+    if code:
+        return code
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    base = _protect_base_url(cfg)
+    print(f"Unnamed Protect face groups that match a known person ({len(report['unnamed'])}):")
+    for s in report["unnamed"]:
+        print(
+            f"  {s['name']:<22} score {s['score']:.2f} margin {s['margin']:.2f} "
+            f"({s['facesScored']} faces, {s['detections']} sightings)  "
+            f"{base}/protect/detections/find-anything?labels=group%3A{s['groupId']}&tab=peopleAndFaces"
+        )
+    print(f"Faces filed under the wrong person ({len(report['misfiled'])}):")
+    for m in report["misfiled"]:
+        print(
+            f"  filed as {m['filedAs']:<22} looks like {m['looksLike']} "
+            f"({m['score']:.2f} vs {m['ownScore']:.2f})  {base}/proxy/protect/api/thumbnails/{m['croppedId']}"
+        )
+    print("Nothing was changed in Protect.")
+    return 0
+
+
 def _cmd_faces(args: argparse.Namespace) -> int:
     import json as _json
 
@@ -281,6 +343,8 @@ def _cmd_faces(args: argparse.Namespace) -> int:
     _setup_logging("WARNING" if args.faces_cmd == "test" and args.json else cfg.log_level)
     recognizer = FaceRecognizer(cfg.faces, acceleration=cfg.acceleration)
     recognizer.analyzer.prepare_sync()
+    if args.faces_cmd == "suggest-protect":
+        return _cmd_faces_suggest_protect(cfg, args, recognizer)
     if args.faces_cmd in ("list", "sync"):
         recognizer.gallery.sync(force=bool(getattr(args, "force", False)))
         stats = recognizer.gallery.stats()
@@ -752,6 +816,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     fp.add_argument("--per-person", type=int, default=10, help="Face photos to keep per person")
     fp.add_argument("--dry-run", action="store_true", help="Show what would be saved")
+    fp.add_argument("--json", action="store_true", help="Emit JSON")
+    fp = faces_sub.add_parser(
+        "suggest-protect",
+        help="Suggest names for Protect's unnamed face groups and flag misfiled faces (read-only)",
+    )
+    fp.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    fp.add_argument("--username", default=None, help="UniFi OS local user, as for import-protect")
+    fp.add_argument("--per-group", type=int, default=5, help="Faces scored per unnamed group")
     fp.add_argument("--json", action="store_true", help="Emit JSON")
     fp = faces_sub.add_parser("test", help="Detect and match faces in images or video files")
     fp.add_argument("paths", nargs="+", help="Image (.jpg/.png/.webp) or video (.mp4) files")

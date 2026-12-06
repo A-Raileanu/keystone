@@ -1303,9 +1303,10 @@ class FaceGallery:
             h.update(f"{rel}\0{mtime}\0{size}\n".encode())
         return h.hexdigest()
 
-    def _embed_reference(self, path: Path) -> tuple[np.ndarray | None, str, float, float]:
+    def embed_reference(self, image: bytes | Path) -> tuple[np.ndarray | None, str, float, float]:
+        """Embed the single dominant face of a reference photo, or say why it doesn't qualify."""
         try:
-            img = load_image(path)
+            img = load_image(image)
         except Exception as exc:
             return None, f"unreadable:{type(exc).__name__}", 0.0, 0.0
         dets = self.analyzer.detect(img, full_frame=True)
@@ -1353,7 +1354,7 @@ class FaceGallery:
                         continue
                     except (ValueError, KeyError, TypeError):
                         pass
-                vec, status, face_px, score = self._embed_reference(self.gallery_dir / rel)
+                vec, status, face_px, score = self.embed_reference(self.gallery_dir / rel)
                 embedded += 1
                 if status != "ok":
                     LOG.warning("Face gallery: skipping %s (%s)", rel, status)
