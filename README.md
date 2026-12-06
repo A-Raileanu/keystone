@@ -108,7 +108,7 @@ On Linux amd64 hosts with an Intel GPU, use the [Intel Compose override](#option
 ```bash
 (
   set -e
-  release=v0.1.8
+  release=v0.1.9
   case "$release" in
     v0.1.[012]) echo "Use the Debian instructions inside an existing container for $release." >&2; exit 1 ;;
   esac
@@ -127,7 +127,7 @@ Keep `KEYSTONE_INSTALL_URL` in this command for tags such as `v0.1.8`, whose wra
 ```bash
 (
   set -e
-  release=v0.1.8
+  release=v0.1.9
   installer=$(mktemp)
   trap 'rm -f "$installer"' EXIT
   curl -fsSL "https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts/install.sh" -o "$installer"
@@ -311,7 +311,13 @@ vision:
 - **Hosted OpenAI or Anthropic:** set `provider` to `openai` or `anthropic`, `base_url` to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, plus `model` and `api_key`.
 - **Skip descriptions:** set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
 
-With vision enabled, Keystone keeps processing video and image event captions past its 120-second window for replying to Protect. During bursts, excess captions wait in the queue so on-demand summaries can take the next available vision slot. Each job has up to 10 minutes from the time a worker takes it from the queue. Individual model requests still use `vision.timeout_seconds`. Keystone attempts to send late results to Protect. If Protect rejects one, you can still search its caption in the Keystone dashboard's activity history. Protect must accept the result to index its CLIP embeddings for Find Anything.
+To limit automatic event descriptions to specific detections, set `vision.caption_object_types: [person, animal]` or `KEYSTONE_VISION_CAPTION_OBJECT_TYPES=person,animal`. The valid types are `person`, `vehicle`, `animal`, and `package`. The default `[]` allows all events. With a nonempty list, an event qualifies when at least one detected type matches. Keystone skips events with no detected type, along with events whose types are all outside the list. Protect callbacks and configured Find Anything indexing continue for skipped events. On-demand AI Summaries remain available, and skipped events add no cross-camera sightings. The `keystone_captions_skipped_total{reason="object_type"}` counter is available at `/metrics`.
+
+To choose which cameras can send frames to the vision provider, set `vision.allowed_cameras: [cam_driveway_gate, cam_front_door]` or `KEYSTONE_VISION_ALLOWED_CAMERAS=cam_driveway_gate,cam_front_door`. Use each camera's Protect ID, the same key `cameras:` entries use. It appears in the camera's Protect URL and as `cam=` in Keystone's event log lines. A camera's MAC address won't match. Matches ignore case, colons, and hyphens. The default `[]` allows every camera. Keystone continues captioning a camera's events after you turn off AI Summary for that camera in Protect. Use this allowlist to exclude its frames from automatic captions and on-demand AI Summaries, and its sightings from cross-camera context. Unlisted cameras keep their configured Find Anything indexing. With an allowlist set, an AI Summary for an unlisted or unidentified camera returns “AI Summary is turned off for this camera in Keystone.” The `keystone_captions_skipped_total{reason="camera"}` counter tracks these skips.
+
+During bursts, excess event captions wait in the queue so on-demand AI Summaries can use available vision slots. If all slots are busy and an event caption is running a model request, Keystone cancels that request and retries it with the same inputs once the summary releases the slot. Summaries wait in order for vision capacity.
+
+With vision enabled, Keystone keeps processing video and image event captions past its 120-second window for replying to Protect. Each caption job has up to 10 minutes from the time a worker takes it from the queue. Individual model requests still use `vision.timeout_seconds`. Keystone attempts to send late results to Protect. If Protect rejects one, you can still search its caption in the Keystone dashboard's activity history. Protect must accept the result to index its CLIP embeddings for Find Anything.
 
 To stop spending compute on expired captions, set `vision.process_past_deadline: false` or `KEYSTONE_VISION_PROCESS_PAST_DEADLINE=false`. This restores the 120-second limit from admission, including time spent waiting.
 
@@ -380,6 +386,10 @@ docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
 ```
 
 Each AI Port dashboard lists only cameras paired to that instance. To view a standalone port's cameras, set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN.
+
+**Animal verification (opt-in).** Set `aiport.animal_clip_verify: true` to check YOLOX animal boxes with the shared search CLIP encoder before smart tracking. For cameras with Animal enabled in Protect, Keystone compares each candidate crop with positive animal prompts and competing look-alike prompts. It keeps the box when the best positive score minus the best negative score reaches `animal_clip_min_margin` (default `-0.02`). A higher margin can also suppress genuine animals. You can replace either prompt list to suit the scene, for example to include foliage among the alternatives for an outdoor camera. [Configuration example](config.example.yaml)
+
+Verification uses the AI Key's image-capable CLIP embedder. AI-Port-only installations and text-only embedding backends retain YOLOX detections. One batch of up to two new crops runs at a time across the service. The camera that starts a check waits up to `animal_clip_timeout_seconds` (2 s by default). Other cameras pass uncached candidates through while it is busy. Overlapping boxes on the same camera can reuse a decision for `animal_clip_cache_seconds` (8 s by default, 0 to disable). The AI Port status field `animalVerification` reports completed checks, below-margin decisions, cache hits and candidates passed without a decision.
 
 To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`. Leave the setting empty to use the frame-read clock. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the frame-read clock when it cannot calibrate.
 
@@ -569,14 +579,14 @@ If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls bac
 
 The CUDA build can run the AI Port YOLOX detector, CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) and on an RTX 3070 (Linux x86-64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
 
-From a Keystone repository checkout, prepare your configuration and start the stack:
+For **Docker Compose** on a Linux amd64 host, run these commands in your Keystone Compose directory to pull the prebuilt CUDA image:
 
 ```bash
-python3 scripts/setup-compose.py
-docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d --build
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/docker-compose.cuda.yml
+docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d
 ```
 
-The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. On amd64, `ghcr.io/seearms/keystone:latest-cuda` and `keystone-aio:latest-cuda` are prebuilt; run them with `--gpus all` and `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
+In a repository checkout, use the included override after running `python3 scripts/setup-compose.py`. Keep both `-f` options on later Compose commands, including image updates. The override pulls `ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda` (set `KEYSTONE_IMAGE_TAG=edge` in `.env` to pull `:edge-cuda` before the next versioned release is tagged), exposes the GPU, and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. On Linux ARM64 (or for a local build), build the `cuda` target locally (`docker build --target cuda -t keystone-cuda:local .`) and point `image:` in `docker-compose.cuda.yml` at `keystone-cuda:local`. Prebuilt `keystone-aio:latest-cuda` images are also published for amd64; run them with `--gpus all` and `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
 
 For local Whisper, set `stt.cuda_encoder: true` and `stt.quantization: fp32` with `acceleration.provider: cuda` to opt in. The environment equivalents are `KEYSTONE_STT_CUDA_ENCODER=true`, `KEYSTONE_STT_QUANTIZATION=fp32`, and `KEYSTONE_ACCEL_PROVIDER=cuda`. FP32 needs more RAM and a larger download (about 278 MiB for the Whisper base ONNX weights versus 75 MiB for INT8). The FP32 encoder uses the same CPU fallback as other CUDA models. The decoder runs on CPU.
 

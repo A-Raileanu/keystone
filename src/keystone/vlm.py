@@ -155,9 +155,10 @@ def build_focus_line(focus_objects: list[str] | None) -> str:
             "If nobody is visible, describe the scene and omit person tags."
         )
     if "animal" in kinds:
+        # Protect often flags only the animal when someone walks a dog; keep that person in the caption.
         return (
-            "Detected subject: animal. Focus your description on the animal(s) and their action "
-            "rather than stationary background vehicles or objects."
+            "Detected subject: animal. Describe the animal(s) and their action, and also any person "
+            "with them (list person in subjects); ignore stationary background vehicles or objects."
         )
     if "package" in kinds:
         return (
@@ -458,6 +459,10 @@ def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
+class CameraNotAllowedError(RuntimeError):
+    """The vision allowlist excludes the requested camera."""
+
+
 class VisionClient:
     """Async VLM client supporting Ollama, OpenAI-compatible, and Anthropic APIs."""
 
@@ -496,6 +501,7 @@ class VisionClient:
         self,
         images: list[bytes],
         *,
+        camera_id: str | None = None,
         frame_offsets_s: list[float] | None = None,
         hint: str = "",
         summary_only: bool = False,
@@ -511,6 +517,8 @@ class VisionClient:
             raise RuntimeError("Vision provider is disabled")
         if not images:
             raise ValueError("At least one image is required")
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for vision")
 
         max_side = min(640, self.config.max_image_side) if summary_only else self.config.max_image_side
         max_frames = 1 if summary_only else self.config.max_frames

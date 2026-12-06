@@ -220,6 +220,7 @@ async def test_runtime_runs_each_port_with_own_identity_and_shared_models(
         assert extra.audio_vad is primary.audio_vad
         assert extra.package_detector is primary.package_detector
         assert extra._protect_camera_names is primary._protect_camera_names
+        assert extra._protect_camera_display_names is primary._protect_camera_display_names
 
         assert primary.mac != extra.mac
         assert primary.device_id != extra.device_id

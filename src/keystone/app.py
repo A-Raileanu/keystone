@@ -10,11 +10,16 @@ from typing import Any
 from aiohttp import web
 
 from .acceleration import acceleration_diagnostics
-from .aiport import AiPortService, combined_status
+from .aiport import (
+    AiPortService,
+    combined_status,
+    parse_protect_camera_names,
+    poll_protect_camera_names,
+)
 from .aiport_manager import ManagedAiPorts, discovery_target
 from .brand import APP_NAME, APP_VERSION
-from .config import Config
-from .control import ControlService, DeviceStateStore
+from .config import Config, normalize_camera_id
+from .control import ControlService, DeviceStateStore, join_cancelled_task
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
@@ -113,6 +118,9 @@ class KeystoneRuntime:
         self.discovery: DiscoveryService | None = None
         self._mgmt_runner: web.AppRunner | None = None
         self._web_runner: web.AppRunner | None = None
+        self._camera_names_task: asyncio.Task[None] | None = None
+        self._protect_camera_names: dict[str, str] = {}
+        self._protect_camera_display_names: dict[str, str] = {}
         # Constructor arguments every extra AI Port shares with the primary (models, history).
         self._aiport_shared: dict[str, Any] = {}
         self.managed_aiports = ManagedAiPorts(
@@ -126,6 +134,38 @@ class KeystoneRuntime:
     def aiport(self) -> AiPortService | None:
         """The primary AI Port, which owns the shared detectors."""
         return self.aiports[0] if self.aiports else None
+
+    def _update_camera_names(self, cameras: Any) -> None:
+        self._protect_camera_names, self._protect_camera_display_names = (
+            parse_protect_camera_names(cameras, self.config.cameras)
+        )
+
+    def _lookup_protect_camera_name(self, camera_id: str) -> str:
+        return self._protect_camera_names.get(normalize_camera_id(camera_id), "")
+
+    def _status_cameras(self) -> dict[str, str]:
+        if self.aiports:
+            attr = "protect_camera_names" if self.config.device.enabled else "paired_protect_camera_names"
+            # Every AI Port shares one name map; paired names differ per port, so merge them.
+            discovered: dict[str, str] = {}
+            for port in self.aiports:
+                discovered.update(getattr(port, attr, None) or {})
+        else:
+            discovered = self._protect_camera_display_names
+        configured_norms = {
+            normalize_camera_id(cid)
+            for cid, cam in self.config.cameras.items()
+            if cam.name
+        }
+        cameras = {
+            cid: name
+            for cid, name in discovered.items()
+            if name and normalize_camera_id(cid) not in configured_norms
+        }
+        for cid, cam in self.config.cameras.items():
+            if cam.name:
+                cameras[cid] = cam.name
+        return cameras
 
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
@@ -184,9 +224,7 @@ class KeystoneRuntime:
                     else {}
                 ),
             },
-            "cameras": {
-                cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
-            },
+            "cameras": self._status_cameras(),
             "acceleration": self._acceleration_status(inference),
             "inference": inference,
             "faces": self.faces.status() if self.faces else {"enabled": False},
@@ -555,7 +593,7 @@ class KeystoneRuntime:
                 audio_vad=primary.audio_vad,
                 audio_classifier=primary.audio_classifier,
                 package_detector=primary.package_detector,
-                camera_names=primary._protect_camera_names,
+                camera_names=(primary._protect_camera_names, primary._protect_camera_display_names),
             )
             self._aiport_shared = shared
             extras = [
@@ -567,11 +605,19 @@ class KeystoneRuntime:
             if self.worker is not None:
                 self.worker.detector = getattr(primary, "detector", None)
                 self.worker.wait_for_live_detection = self._wait_for_aiport_detection_idle
+                self.worker.camera_name_lookup = getattr(primary, "lookup_protect_camera_name", None)
             # The primary warms the shared detector; the config.yaml ports then start together,
             # and dashboard ports last (a failure there is reported rather than fatal).
             await primary.start()
             await asyncio.gather(*(port.start() for port in extras))
             await self.managed_aiports.start()
+        elif self.config.controller.api_key:
+            if self.worker is not None:
+                self.worker.camera_name_lookup = self._lookup_protect_camera_name
+            self._camera_names_task = asyncio.create_task(
+                poll_protect_camera_names(self.config, self._update_camera_names),
+                name="keystone-camera-names",
+            )
 
         if self.config.device.discovery_enabled:
             targets: list[DiscoveryTarget] = []
@@ -639,6 +685,11 @@ class KeystoneRuntime:
         if self.discovery is not None:
             await self.discovery.stop()
             self.discovery = None
+        camera_names_task = getattr(self, "_camera_names_task", None)
+        if camera_names_task is not None:
+            camera_names_task.cancel()
+            await join_cancelled_task(camera_names_task)
+            self._camera_names_task = None
         # Keep ports whose camera cleanup failed so a later stop() can retry them.
         stopped = await asyncio.gather(*(port.stop() for port in self.aiports))
         self.aiports = [port for port, ok in zip(self.aiports, stopped, strict=True) if not ok]

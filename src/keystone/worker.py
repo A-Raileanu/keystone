@@ -19,8 +19,10 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter, OrderedDict, deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,7 +31,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 import aiohttp
 from PIL import Image, ImageColor
 
-from .config import Config
+from .config import Config, normalize_camera_id
 from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
@@ -83,6 +85,7 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
+_CAMERA_SUMMARY_DISABLED = "AI Summary is turned off for this camera in Keystone."
 _SNAPSHOT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
 _INDEX_META_SOURCES = ("thumbnailMeta", "roiMeta", "personMeta", "vehicleMeta")
 _DEFAULT_META_KINDS = {"personMeta": "person", "vehicleMeta": "vehicle"}
@@ -452,6 +455,28 @@ class _QueuedJob:
     res_url: str = field(compare=False)
     admitted_at: float = field(compare=False)
     deadline: float = field(compare=False)
+    timings: dict[str, float] = field(default_factory=dict, compare=False)
+    caption_skipped: bool = field(default=False, compare=False)
+    active_phase: tuple[str, float] | None = field(default=None, compare=False)
+
+    def set_phase(self, phase: str | None) -> float:
+        now = time.monotonic()
+        if self.active_phase is not None:
+            previous, started = self.active_phase
+            self.timings[previous] = now - started
+        self.active_phase = (phase, now) if phase is not None else None
+        return now
+
+    def timing_summary(self, now: float) -> str:
+        parts = [f"timeout={self.deadline - self.admitted_at:.1f}s"]
+        for phase in ("queued", "media", "vlm_wait", "inference", "callback"):
+            if phase in self.timings:
+                parts.append(f"{phase}={self.timings[phase]:.1f}s")
+            elif self.active_phase is not None and phase == self.active_phase[0]:
+                parts.append(f"{phase}={now - self.active_phase[1]:.1f}s+ (in progress)")
+            else:
+                parts.append(f"{phase}=skipped")
+        return " ".join(parts)
 
 
 class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
@@ -469,6 +494,101 @@ class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
             self._queue.remove(job)
             heapq.heapify(self._queue)
         return job
+
+
+@dataclass(eq=False)
+class _CaptionVlmSlot:
+    camera: str
+    event: str
+    active: bool = True
+    resume: asyncio.Event | None = None
+
+
+class _VlmGate:
+    """Lend a held caption permit to a summary until its VLM work finishes."""
+
+    def __init__(self, slots: int) -> None:
+        self._sem = asyncio.Semaphore(max(1, slots))
+        self._changed = asyncio.Event()
+        self._summary_turn = asyncio.Lock()
+        self._describing: dict[_CaptionVlmSlot, asyncio.Task[VisionResult]] = {}
+
+    def _release(self) -> None:
+        self._sem.release()
+        self._changed.set()
+
+    @asynccontextmanager
+    async def caption(self, camera: str, event: str) -> AsyncIterator[_CaptionVlmSlot]:
+        await self._sem.acquire()
+        slot = _CaptionVlmSlot(camera, event)
+        try:
+            yield slot
+        finally:
+            slot.active = False
+            # If the summary still owns the permit, its exit will release it.
+            if slot.resume is None or slot.resume.is_set():
+                self._release()
+
+    async def describe_caption(
+        self, slot: _CaptionVlmSlot, describe: Callable[[], Coroutine[Any, Any, VisionResult]]
+    ) -> VisionResult:
+        while True:
+            task = asyncio.create_task(describe())
+            self._describing[slot] = task
+            self._changed.set()
+            try:
+                result = await task
+            except asyncio.CancelledError:
+                # A worker timeout or shutdown still cancels the whole caption.
+                owner = asyncio.current_task()
+                if slot.resume is None or (owner is not None and owner.cancelling()):
+                    raise
+            else:
+                if slot.resume is None:
+                    return result
+            finally:
+                del self._describing[slot]
+            await slot.resume.wait()
+            slot.resume = None
+
+    @asynccontextmanager
+    async def summary(self, event: str) -> AsyncIterator[None]:
+        borrowed = None
+        acquired = False
+        try:
+            # Only acquisition is serialized. Summaries can use separate permits.
+            async with self._summary_turn:
+                while self._sem.locked():
+                    candidate = next((
+                        (slot, task) for slot, task in reversed(self._describing.items())
+                        if slot.resume is None and not task.done() and not task.cancelling()
+                    ), None)
+                    if candidate is not None:
+                        borrowed, task = candidate
+                        borrowed.resume = asyncio.Event()
+                        task.cancel()
+                        LOG.info(
+                            "Paused caption event=%s cam=%s for on-demand summary event=%s; retrying after it",
+                            borrowed.event, borrowed.camera, event,
+                        )
+                        # Wait for request cleanup without forwarding summary cancellation.
+                        await asyncio.wait((task,))
+                        break
+                    # Registrations and permit releases both wake a waiting summary.
+                    self._changed.clear()
+                    await self._changed.wait()
+                else:
+                    await self._sem.acquire()
+                    acquired = True
+            yield
+        finally:
+            if borrowed is not None:
+                assert borrowed.resume is not None
+                borrowed.resume.set()
+                if not borrowed.active:
+                    self._release()
+            elif acquired:
+                self._release()
 
 
 @dataclass(slots=True)
@@ -1066,10 +1186,14 @@ def select_lpr_timestamps(
     return sorted(chosen)
 
 
+_TRIGGER_META_SOURCES = ("thumbnailMeta", "personMeta", "vehicleMeta", "faceMeta", "roiMeta")
+_DETECTION_ALIASES = {"face": "person", "licenseplate": "vehicle"}
+
+
 def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
     """Return sorted canonical object classes detected in this Protect event."""
     kinds: set[str] = set()
-    for source in ("thumbnailMeta", "personMeta", "vehicleMeta", "faceMeta", "roiMeta"):
+    for source in _TRIGGER_META_SOURCES:
         for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
             k = "person" if source == "faceMeta" else (kind or "").strip().lower()
             if k == "face":
@@ -1079,6 +1203,21 @@ def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
         if kinds and source == "thumbnailMeta":
             break
     return sorted(kinds)
+
+
+def event_detection_types(body: dict[str, Any]) -> set[str]:
+    """Every object class Protect reports for the event, from all metadata and smartDetectTypes.
+
+    Unlike ``extract_trigger_objects`` (the caption focus), this never stops at the thumbnails.
+    """
+    kinds: set[str] = set()
+    for source in _TRIGGER_META_SOURCES:
+        for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
+            kinds.add("person" if source == "faceMeta" else _meta_object_kind(source, kind))
+    smart_types = body.get("smartDetectTypes")
+    if isinstance(smart_types, list):
+        kinds.update(str(t).strip().lower() for t in smart_types)
+    return {_DETECTION_ALIASES.get(k, k) for k in kinds} & _SNAPSHOT_TYPES
 
 
 def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
@@ -1354,6 +1493,7 @@ class WorkerService:
         self.lpr = lpr
         self.detector = detector
         self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
+        self.camera_name_lookup: Callable[[str], str] | None = None
         self.history = history
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
@@ -1381,7 +1521,7 @@ class WorkerService:
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
         self._session: aiohttp.ClientSession | None = None
-        self._vlm_sem = asyncio.Semaphore(max(1, config.vision.max_concurrency))
+        self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
 
@@ -1409,6 +1549,7 @@ class WorkerService:
         self.caption_count = 0
         self.caption_total_ms = 0
         self.last_caption_ms = 0
+        self._captions_skipped: Counter[str] = Counter({"camera": 0, "object_type": 0})
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=96)
@@ -1419,9 +1560,9 @@ class WorkerService:
         cam = self.config.cameras.get(camera_id)
         if cam is not None:
             return cam
-        norm = camera_id.replace(":", "").replace("-", "").strip().upper()
+        norm = normalize_camera_id(camera_id)
         for key, entry in self.config.cameras.items():
-            if key.replace(":", "").replace("-", "").strip().upper() == norm:
+            if normalize_camera_id(key) == norm:
                 return entry
         return None
 
@@ -1429,6 +1570,10 @@ class WorkerService:
         cam = self._lookup_camera_config(camera_id)
         if cam and cam.name:
             return cam.name
+        if self.camera_name_lookup is not None:
+            name = self.camera_name_lookup(camera_id)
+            if name:
+                return name
         return camera_id
 
     async def record_activity(
@@ -1800,6 +1945,8 @@ class WorkerService:
         animals: Sequence[str] | None = None,
         vehicle_interaction: str | None = None,
     ) -> None:
+        if not self.config.vision.allows_camera(camera_id):
+            return
         # Keep stored descriptions for matching heuristics and redact verified names and plates.
         # Prompt appearance hints and verified identity propagation use separate structured fields.
         raw_desc = description.strip()
@@ -2710,6 +2857,25 @@ class WorkerService:
         self.caption_consecutive_failed = 0
         self.caption_last_success_at = int(time.time() * 1000)
 
+    def _caption_skip_reason(self, camera_id: str, detected_types: Sequence[str]) -> str | None:
+        if not self.vision.enabled:
+            return None
+        if not self.config.vision.allows_camera(camera_id):
+            return "camera"
+        allowed_types = self.config.vision.caption_object_types
+        if allowed_types and set(allowed_types).isdisjoint(detected_types):
+            return "object_type"
+        return None
+
+    def _record_caption_skip(self, job: _QueuedJob, reason: str, detected_types: Sequence[str]) -> None:
+        job.caption_skipped = True
+        self._captions_skipped[reason] += 1
+        camera_id, event_id = _job_camera_event(job.payload)
+        LOG.info(
+            "Skipping caption event=%s cam=%s objects=%s reason=%s",
+            event_id, camera_id, detected_types, reason,
+        )
+
     def status(self) -> dict[str, Any]:
         live_queued = self._queue.qsize()
         retro_queued = self._retro_queue.qsize()
@@ -2752,6 +2918,7 @@ class WorkerService:
             "lastLatencyMs": self.last_caption_ms,
             "captionCount": self.caption_count,
             "captionTotalMs": self.caption_total_ms,
+            "captionsSkipped": dict(self._captions_skipped),
         }
 
     async def start(self) -> None:
@@ -2893,11 +3060,12 @@ class WorkerService:
             self._op_counts[job.operation] += 1
             self._queued_by_category[_job_category(job.operation)] += 1
             LOG.info(
-                "Admitted %s (camera=%s event=%s queue=%d)",
+                "Admitted %s (camera=%s event=%s queue=%d) timeout=%.1fs",
                 job.operation,
                 cam_id,
                 evt_id,
                 self._queue.qsize(),
+                job.deadline - job.admitted_at,
             )
         self._work_ready.set()
         return {"status": "queued", "operation": job.operation}
@@ -2986,6 +3154,8 @@ class WorkerService:
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
+            if job.operation == "on_demand":
+                job.timings["queued"] = time.monotonic() - job.admitted_at
             is_caption = job.operation in _CAPTION_OPERATIONS
             if is_caption:
                 self._active_captions += 1
@@ -3014,10 +3184,11 @@ class WorkerService:
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)
                     LOG.warning(
-                        "Dropping expired %s job (camera=%s event=%s)",
+                        "Dropping expired %s job (camera=%s event=%s)%s",
                         job.operation,
                         cam_id,
                         evt_id,
+                        f" ({job.timing_summary(time.monotonic())})" if job.timings else "",
                     )
                     self.failed += 1
                     if category == "stt":
@@ -3027,7 +3198,8 @@ class WorkerService:
                 async with asyncio.timeout(remaining):
                     await self._execute(job)
                 self.completed += 1
-                self._record_job_success(job.operation)
+                if not job.caption_skipped:
+                    self._record_job_success(job.operation)
                 ok = True
             except asyncio.CancelledError:
                 raise
@@ -3036,13 +3208,17 @@ class WorkerService:
                 if category == "stt":
                     self.stt_failed += 1
                 cam_id, evt_id = _job_camera_event(job.payload)
-                self._record_job_failure(job.operation, cam_id, _format_exc(exc))
+                error = _format_exc(exc)
+                self._record_job_failure(job.operation, cam_id, error)
+                if job.timings:
+                    now = time.monotonic()
+                    error += f" after {now - job.admitted_at:.1f}s ({job.timing_summary(now)})"
                 LOG.warning(
                     "Job %s failed (camera=%s event=%s): %s",
                     job.operation,
                     cam_id,
                     evt_id,
-                    _format_exc(exc),
+                    error,
                 )
             finally:
                 if is_caption:
@@ -3914,7 +4090,7 @@ class WorkerService:
         identities: list[Identity] = list(direct_identities)
 
         # Run VLM for rich description + tags + attributes.
-        # Build context hint and record sightings inside _vlm_sem so back-to-back queued
+        # Build context hint and record sightings inside the VLM gate so back-to-back queued
         # events across cameras immediately see each other's completed descriptions.
         description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
@@ -3941,8 +4117,10 @@ class WorkerService:
             or "animal" in trigger_objects
             or any((t[3] or "").lower() == "animal" for t in targets)
         )
-        if self.vision.enabled:
-            async with self._vlm_sem:
+        detected_types = sorted(event_detection_types(body).union(trigger_objects))
+        skip_reason = self._caption_skip_reason(camera_id, detected_types)
+        if self.vision.enabled and skip_reason is None:
+            async with self._vlm_gate.caption(camera_id, event_id) as slot:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -4027,12 +4205,17 @@ class WorkerService:
                         propagated_vehicle, v_origin_ms, v_origin_rec = found_v
                         prop_vehicle_origin = (v_origin_ms, v_origin_rec)
                         identities = [*identities, propagated_vehicle]
-                vlm_result = await self.vision.describe(
-                    vlm_frames,
-                    frame_offsets_s=vlm_offsets,
-                    hint=hint,
-                    people=[i.prompt_label() for i in identities],
-                    focus_objects=trigger_objects,
+                vlm_result = await self._vlm_gate.describe_caption(
+                    slot,
+                    partial(
+                        self.vision.describe,
+                        vlm_frames,
+                        camera_id=camera_id,
+                        frame_offsets_s=vlm_offsets,
+                        hint=hint,
+                        people=[i.prompt_label() for i in identities],
+                        focus_objects=trigger_objects,
+                    ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 # Drop tentative (low-CLIP cross-view) propagated identities unless the VLM
@@ -4164,6 +4347,8 @@ class WorkerService:
                     vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         else:
+            if skip_reason is not None:
+                self._record_caption_skip(job, skip_reason, detected_types)
             reconciled_wildlife = reconcile_wildlife_with_vlm(
                 clip_species=clip_wildlife,
                 by_crop=wildlife_by_crop,
@@ -4239,7 +4424,10 @@ class WorkerService:
                 else:
                     if text_vec is None:
                         text_vec = await self.embedder.embed_text(
-                            vlm_result.description or " ".join(vlm_result.tags) or "motion"
+                            vlm_result.description
+                            or " ".join(vlm_result.tags)
+                            or " ".join(detected_types)
+                            or "motion"
                         )
                     vectors = [text_vec for _ in objs]
 
@@ -4388,20 +4576,21 @@ class WorkerService:
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]
-        LOG.info(
-            "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)%s",
-            event_id,
-            camera_id,
-            total_ms / 1000.0,
-            len(vlm_frames),
-            vlm_result.description,
-            tag_names[:8],
-            indexed_objects,
-            f" identities={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
-        )
-        self.caption_count += 1
-        self.caption_total_ms += total_ms
-        self.last_caption_ms = total_ms
+        if skip_reason is None:
+            LOG.info(
+                "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)%s",
+                event_id,
+                camera_id,
+                total_ms / 1000.0,
+                len(vlm_frames),
+                vlm_result.description,
+                tag_names[:8],
+                indexed_objects,
+                f" identities={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
+            )
+            self.caption_count += 1
+            self.caption_total_ms += total_ms
+            self.last_caption_ms = total_ms
         now_ms = int(time.time() * 1000)
         cam_name = self._camera_label(camera_id)
         event_record: dict[str, Any] = {
@@ -4422,6 +4611,8 @@ class WorkerService:
         if wildlife_species:
             event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
                                        for w in wildlife_species.values()]
+        if skip_reason is not None:
+            event_record["captionSkipped"] = skip_reason
         self.recent_events.appendleft(event_record)
         await self.record_activity(
             {**event_record, "kind": "caption"},
@@ -4469,7 +4660,11 @@ class WorkerService:
         vlm_result = VisionResult(description="", tags=[], attributes={})
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
-        if self.vision.enabled:
+        detected_types = sorted(event_detection_types(body))
+        skip_reason = self._caption_skip_reason(camera_id, detected_types)
+        if skip_reason is not None:
+            self._record_caption_skip(job, skip_reason, detected_types)
+        elif self.vision.enabled:
             has_unknown_face = bool(face_result and face_result.unknown_quality_faces)
             person_identities = [i for i in identities if i.kind == "person"]
             vehicle_identities = [i for i in identities if i.kind == "vehicle"]
@@ -4478,7 +4673,7 @@ class WorkerService:
                 if len(person_identities) == 1 and not has_unknown_face
                 else ()
             )
-            async with self._vlm_sem:
+            async with self._vlm_gate.caption(camera_id, event_id) as slot:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -4486,11 +4681,16 @@ class WorkerService:
                     queries=query_embeddings,
                     trigger_objects=trigger_objects,
                 )
-                vlm_result = await self.vision.describe(
-                    [img_bytes],
-                    hint=hint,
-                    people=[i.prompt_label() for i in identities],
-                    focus_objects=trigger_objects,
+                vlm_result = await self._vlm_gate.describe_caption(
+                    slot,
+                    partial(
+                        self.vision.describe,
+                        [img_bytes],
+                        camera_id=camera_id,
+                        hint=hint,
+                        people=[i.prompt_label() for i in identities],
+                        focus_objects=trigger_objects,
+                    ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 cam_label = self._camera_label(camera_id)
@@ -4608,32 +4808,34 @@ class WorkerService:
         )
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_callback(job, payload, delivered)
-        self.caption_count += 1
-        self.caption_total_ms += elapsed_ms
-        self.last_caption_ms = elapsed_ms
-        await self.record_activity(
-            {
-                "kind": "caption",
-                "subtype": "image",
-                "protectCallbackDelivered": delivered,
-                "cameraId": camera_id,
-                "cameraName": self._camera_label(camera_id),
-                "eventId": event_id,
-                "description": vlm_result.description,
-                "tags": [t["tag"] for t in ram_tags],
-                "identities": [i.to_dict() for i in identities],
-                "faces": face_result.to_dict() if face_result else None,
-                "elapsedMs": elapsed_ms,
-            },
-            thumb_jpeg=self._pick_activity_thumb(face_result, None),
-        )
-        LOG.info(
-            "Described image event=%s cam=%s in %.1fs: %r",
-            event_id,
-            camera_id,
-            elapsed_ms / 1000.0,
-            vlm_result.description,
-        )
+        if skip_reason is None:
+            self.caption_count += 1
+            self.caption_total_ms += elapsed_ms
+            self.last_caption_ms = elapsed_ms
+        activity: dict[str, Any] = {
+            "kind": "caption",
+            "subtype": "image",
+            "protectCallbackDelivered": delivered,
+            "cameraId": camera_id,
+            "cameraName": self._camera_label(camera_id),
+            "eventId": event_id,
+            "description": vlm_result.description,
+            "tags": [t["tag"] for t in ram_tags],
+            "identities": [i.to_dict() for i in identities],
+            "faces": face_result.to_dict() if face_result else None,
+            "elapsedMs": elapsed_ms,
+        }
+        if skip_reason is not None:
+            activity["captionSkipped"] = skip_reason
+        await self.record_activity(activity, thumb_jpeg=self._pick_activity_thumb(face_result, None))
+        if skip_reason is None:
+            LOG.info(
+                "Described image event=%s cam=%s in %.1fs: %r",
+                event_id,
+                camera_id,
+                elapsed_ms / 1000.0,
+                vlm_result.description,
+            )
 
     def _retro_image_url(self, entry: dict[str, Any]) -> str | None:
         """Thumbnail URL for a multipleImages entry: reqUrl if valid, else /image/<imageId>."""
@@ -4837,58 +5039,64 @@ class WorkerService:
         )
 
     async def _run_on_demand(self, job: _QueuedJob) -> None:
-        started = time.monotonic()
+        started = job.set_phase("media")
         body = job.payload
-        raw_urls: list[str] = []
+        raw_url = ""
         if isinstance(body.get("videoUrl"), str) and body["videoUrl"]:
-            raw_urls.append(body["videoUrl"])
+            raw_url = body["videoUrl"]
         elif isinstance(body.get("reqUrls"), list):
-            raw_urls.extend(str(u) for u in body["reqUrls"] if u)
+            raw_url = next((str(url) for url in body["reqUrls"] if url), "")
         elif isinstance(body.get("reqUrl"), str) and body["reqUrl"]:
-            raw_urls.append(body["reqUrl"])
+            raw_url = body["reqUrl"]
+
+        resolved = self._resolve_controller_url(raw_url) if raw_url else ""
+        orig_query = dict(parse_qsl(urlsplit(resolved).query))
+        cam_id = str(body.get("cameraId") or body.get("camera") or orig_query.get("camera") or "")
+        evt_id = str(body.get("eventId") or body.get("event") or "?")
+        if not self.config.vision.allows_camera(cam_id):
+            job.caption_skipped = True
+            self._captions_skipped["camera"] += 1
+            LOG.info("Skipping AI Summary event=%s cam=%s reason=camera", evt_id, cam_id or "?")
+            job.set_phase("callback")
+            await self._post_json_callback(job.res_url, {"description": _CAMERA_SUMMARY_DISABLED})
+            job.set_phase(None)
+            return
+        if not resolved:
+            raise ValueError("on_demand job provided no usable media")
 
         target_ts = body.get("timestamp")
-        images: list[bytes] = []
         ev_start_ms = 0
         ev_end_ms = 0
-        query_cam_id = ""
-        for raw_url in raw_urls[:1]:
-            resolved = self._resolve_controller_url(raw_url)
-            orig_query = dict(parse_qsl(urlsplit(resolved).query))
-            query_cam_id = orig_query.get("camera", "")
-            window: tuple[int, int] | None = None
+        window: tuple[int, int] | None = None
+        offset_s = 1.0
+        try:
+            start_ms = int(orig_query["start"]) if "start" in orig_query else None
+            end_ms = int(orig_query["end"]) if "end" in orig_query else None
+            if start_ms is not None and end_ms is not None and end_ms > start_ms:
+                ev_start_ms, ev_end_ms = start_ms, end_ms
+                if isinstance(target_ts, (int, float)):
+                    anchor = min(max(int(target_ts), start_ms), end_ms)
+                else:
+                    anchor = (start_ms + end_ms) // 2
+                if end_ms - start_ms > 6000:
+                    w_start = max(start_ms, anchor - 2000)
+                    w_end = min(end_ms, w_start + 4000)
+                    w_start = max(start_ms, w_end - 4000)
+                    window = (w_start, w_end)
+                    eff_start, eff_end = w_start, w_end
+                else:
+                    eff_start, eff_end = start_ms, end_ms
+                offset_s = max(0.0, (anchor - eff_start) / 1000.0)
+                offset_s = min(offset_s, max(0.0, (eff_end - eff_start) / 1000.0 - 0.25))
+        except (ValueError, TypeError):
+            window = None
             offset_s = 1.0
-            try:
-                start_ms = int(orig_query["start"]) if "start" in orig_query else None
-                end_ms = int(orig_query["end"]) if "end" in orig_query else None
-                if start_ms is not None and end_ms is not None and end_ms > start_ms:
-                    ev_start_ms, ev_end_ms = start_ms, end_ms
-                    if isinstance(target_ts, (int, float)):
-                        anchor = min(max(int(target_ts), start_ms), end_ms)
-                    else:
-                        anchor = (start_ms + end_ms) // 2
-                    if end_ms - start_ms > 6000:
-                        w_start = max(start_ms, anchor - 2000)
-                        w_end = min(end_ms, w_start + 4000)
-                        w_start = max(start_ms, w_end - 4000)
-                        window = (w_start, w_end)
-                        eff_start, eff_end = w_start, w_end
-                    else:
-                        eff_start, eff_end = start_ms, end_ms
-                    offset_s = max(0.0, (anchor - eff_start) / 1000.0)
-                    offset_s = min(offset_s, max(0.0, (eff_end - eff_start) / 1000.0 - 0.25))
-            except (ValueError, TypeError):
-                window = None
-                offset_s = 1.0
-            url = rewrite_export_to_mp4(resolved, window=window)
-            data = await self._fetch_bytes(url)
-            if data.startswith((b"\xff\xd8\xff", b"\x89PNG")):
-                images.append(data)
-            else:
-                images.append(await self._extract_frame(data, offset_s))
-        if not images:
-            raise ValueError("on_demand job provided no usable media")
-        cam_id = str(body.get("cameraId") or body.get("camera") or query_cam_id or "")
+        url = rewrite_export_to_mp4(resolved, window=window)
+        data = await self._fetch_bytes(url)
+        if data.startswith((b"\xff\xd8\xff", b"\x89PNG")):
+            images = [data]
+        else:
+            images = [await self._extract_frame(data, offset_s)]
         if ev_start_ms == 0 and isinstance(target_ts, (int, float)):
             ev_start_ms = ev_end_ms = int(target_ts)
         query_embeddings: list[tuple[str | None, list[float]]] = []
@@ -4900,7 +5108,6 @@ class WorkerService:
         ):
             [full_vec] = await self.embedder.embed_image_crops(images[0], [(0.0, 0.0, 1.0, 1.0)])
             query_embeddings.append((None, full_vec))
-        evt_id = str(body.get("eventId") or body.get("event") or "?")
         # Reuse identities already established for this event by recognizeKeyFrames, plus a
         # fresh face scan of the summary frame.
         face_result = await self._scan_faces_images(images)
@@ -4909,7 +5116,9 @@ class WorkerService:
             list(self._event_identities.get(evt_id, [])),
             face_result.identities if face_result else [],
         )
-        async with self._vlm_sem:
+        job.set_phase("vlm_wait")
+        async with self._vlm_gate.summary(evt_id):
+            job.set_phase("inference")
             hint = self._build_context_hint(
                 camera_id=cam_id,
                 start_ms=ev_start_ms,
@@ -4918,13 +5127,16 @@ class WorkerService:
             )
             vlm_result = await self.vision.describe(
                 images,
+                camera_id=cam_id,
                 summary_only=True,
                 hint=hint,
                 people=[i.prompt_label() for i in identities],
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
+        job.set_phase("callback")
         await self._post_json_callback(job.res_url, {"description": vlm_result.description})
-        elapsed_ms = round((time.monotonic() - started) * 1000)
+        finished = job.set_phase(None)
+        elapsed_ms = round((finished - started) * 1000)
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
@@ -4943,12 +5155,13 @@ class WorkerService:
             thumb_jpeg=self._pick_activity_thumb(face_result, None),
         )
         LOG.info(
-            "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s",
+            "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s (%s)",
             evt_id,
             cam_id or "?",
             elapsed_ms / 1000.0,
             vlm_result.description,
             f" identities={[i.name for i in identities]}" if identities else "",
+            job.timing_summary(finished),
         )
 
     async def _run_reverify(self, job: _QueuedJob) -> None:

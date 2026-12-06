@@ -915,6 +915,7 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
         advertise_ip = "127.0.0.1"
         detector = audio_vad = audio_classifier = package_detector = None
         _protect_camera_names: dict[str, str] = {}
+        _protect_camera_display_names: dict[str, str] = {}
 
         def __init__(self, config: Config, **kwargs: Any) -> None:
             captured.append(kwargs.get("embedder"))

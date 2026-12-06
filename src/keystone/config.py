@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 import secrets
@@ -43,6 +44,11 @@ def normalize_mac(mac: str) -> str:
     if int(cleaned[:2], 16) & 1:
         raise ValueError(f"MAC address must be unicast: {mac!r}")
     return cleaned
+
+
+def normalize_camera_id(camera_id: str) -> str:
+    """Normalize a Protect camera ID for comparison."""
+    return camera_id.replace(":", "").replace("-", "").strip().upper()
 
 
 CONTROL_PROFILES = ("device-service", "ucp4")
@@ -112,6 +118,16 @@ class VisionConfig:
     language: str = ""
     multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
     structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
+    caption_object_types: list[str] = field(default_factory=list)
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        if not self.allowed_cameras:
+            return True
+        normalized = normalize_camera_id(camera_id or "")
+        return bool(normalized) and any(
+            normalize_camera_id(allowed) == normalized for allowed in self.allowed_cameras
+        )
 
     @property
     def captions_enabled(self) -> bool:
@@ -403,6 +419,20 @@ class AiPortConfig:
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
     # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
     flv_audio_header_timeout: float = 15.0
+    # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
+    animal_clip_verify: bool = False
+    animal_clip_min_margin: float = -0.02
+    animal_clip_timeout_seconds: float = 2.0
+    animal_clip_cache_seconds: float = 8.0
+    animal_clip_positive_prompts: list[str] = field(default_factory=lambda: [
+        "a photo of a dog", "a photo of a domestic cat", "a photo of a bird", "a photo of a horse",
+        "a photo of a sheep", "a photo of a cow", "a photo of a bear",
+    ])
+    animal_clip_negative_prompts: list[str] = field(default_factory=lambda: [
+        "a photo of a person wearing a coat", "a photo of a person walking", "a photo of a person's legs and shoes",
+        "a photo of a bag or a suitcase", "a photo of a piece of clothing", "a photo of furniture",
+        "a photo of an empty hallway", "a photo of an empty floor", "a photo of a vehicle",
+    ])
     # Package detection (Protect "package" + "packageMaincam") via Apache-2.0 D-FINE Small
     # Objects365 ONNX + optional CLIP zero-shot verification. Lazy: nothing downloads or loads
     # until Protect enables "package" on at least one paired camera.
@@ -660,6 +690,7 @@ class Config:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
         self.validate_aiport_audio()
+        self.validate_aiport_animals()
         self.validate_aiport_package()
         self.validate_enhance()
 
@@ -758,6 +789,27 @@ class Config:
         ap.flv_audio_header_timeout = float(ap.flv_audio_header_timeout)
         if not 2.0 <= ap.flv_audio_header_timeout <= 120.0:
             raise ValueError("aiport.flv_audio_header_timeout must be between 2 and 120")
+
+    def validate_aiport_animals(self) -> None:
+        ap = self.aiport
+        if isinstance(ap.animal_clip_verify, str):
+            ap.animal_clip_verify = _as_bool(ap.animal_clip_verify)
+        if not isinstance(ap.animal_clip_verify, bool):
+            raise ValueError("aiport.animal_clip_verify must be a boolean")
+        ap.animal_clip_min_margin = float(ap.animal_clip_min_margin)
+        if not -1.0 <= ap.animal_clip_min_margin <= 1.0:
+            raise ValueError("aiport.animal_clip_min_margin must be between -1 and 1")
+        ap.animal_clip_timeout_seconds = float(ap.animal_clip_timeout_seconds)
+        if not 0.1 <= ap.animal_clip_timeout_seconds <= 30:
+            raise ValueError("aiport.animal_clip_timeout_seconds must be between 0.1 and 30")
+        ap.animal_clip_cache_seconds = float(ap.animal_clip_cache_seconds)
+        if not math.isfinite(ap.animal_clip_cache_seconds) or ap.animal_clip_cache_seconds < 0:
+            raise ValueError("aiport.animal_clip_cache_seconds must be finite and nonnegative")
+        for key in ("animal_clip_positive_prompts", "animal_clip_negative_prompts"):
+            prompts = getattr(ap, key)
+            if not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts):
+                raise ValueError(f"aiport.{key} must be a nonempty list of text prompts")
+            setattr(ap, key, [p.strip() for p in prompts])
 
     def validate_aiport_package(self) -> None:
         """Normalize and validate aiport.package_* (raises ValueError)."""
@@ -866,6 +918,7 @@ class Config:
     def validate_vision(self) -> None:
         """Normalize and validate vision.* request, token budget and cross-camera settings."""
         from .vlm import (
+            SUBJECT_TYPES,
             VISION_MULTIMODAL_CONTENT_ORDERS,
             VISION_STRUCTURED_OUTPUTS,
             normalize_frame_layout,
@@ -876,6 +929,40 @@ class Config:
             self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
+        object_types = self.vision.caption_object_types
+        if isinstance(object_types, str):
+            object_types = object_types.split(",")
+        valid_types = ", ".join(SUBJECT_TYPES)
+        if not isinstance(object_types, list):
+            raise ValueError(
+                f"vision.caption_object_types must be a list or comma-separated string (got {object_types!r}). "
+                f"Valid types: {valid_types}"
+            )
+        normalized = []
+        for value in object_types:
+            kind = value.strip().lower() if isinstance(value, str) else value
+            if kind == "":
+                continue
+            if kind not in SUBJECT_TYPES:
+                raise ValueError(f"vision.caption_object_types has invalid type {value!r}. Valid types: {valid_types}")
+            if kind not in normalized:
+                normalized.append(kind)
+        self.vision.caption_object_types = normalized
+        allowed_cameras = self.vision.allowed_cameras
+        if isinstance(allowed_cameras, str):
+            allowed_cameras = allowed_cameras.split(",")
+        if not isinstance(allowed_cameras, list):
+            raise ValueError(
+                f"vision.allowed_cameras must be a list or comma-separated string (got {allowed_cameras!r})"
+            )
+        cameras_by_id: dict[str, str] = {}
+        for value in allowed_cameras:
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                raise ValueError(f"vision.allowed_cameras has invalid camera ID {value!r}")
+            camera_id = str(value).strip()
+            if camera_id:
+                cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
+        self.vision.allowed_cameras = list(cameras_by_id.values())
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.multimodal_content_order = normalize_vision_option(
             "multimodal_content_order",
@@ -1060,6 +1147,12 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
+        ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
+        ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
+        ("AIPORT_ANIMAL_CLIP_CACHE_SECONDS", cfg.aiport, "animal_clip_cache_seconds", float),
+        ("AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS", cfg.aiport, "animal_clip_positive_prompts", yaml.safe_load),
+        ("AIPORT_ANIMAL_CLIP_NEGATIVE_PROMPTS", cfg.aiport, "animal_clip_negative_prompts", yaml.safe_load),
         ("AIPORT_PACKAGE_ENABLED", cfg.aiport, "package_enabled", _as_bool),
         ("AIPORT_PACKAGE_QUANTIZATION", cfg.aiport, "package_quantization", str),
         ("AIPORT_PACKAGE_MODEL_DIR", cfg.aiport, "package_model_dir", str),
@@ -1077,6 +1170,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
+        ("VISION_CAPTION_OBJECT_TYPES", cfg.vision, "caption_object_types", str),
+        ("VISION_ALLOWED_CAMERAS", cfg.vision, "allowed_cameras", str),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_MULTIMODAL_CONTENT_ORDER", cfg.vision, "multimodal_content_order", str),

@@ -22,7 +22,7 @@ import time
 import uuid
 import zlib
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +33,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from .aiport_animal import AnimalDecision, AnimalVerifier
 from .aiport_audio import (
     ALL_PROTECT_AUDIO_TYPES,
     FRAME_MS,
@@ -72,7 +73,13 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import PROTECT_API_PORT, AiPortIdentity, Config
+from .config import (
+    PROTECT_API_PORT,
+    AiPortIdentity,
+    CameraContextConfig,
+    Config,
+    normalize_camera_id,
+)
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
@@ -97,8 +104,101 @@ PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
 
 
-def _camera_key(device_id: str) -> str:
-    return device_id.replace(":", "").replace("-", "").strip().upper()
+def _lookup_configured_camera_name(
+    configured_cameras: Mapping[str, CameraContextConfig],
+    *identifiers: str,
+) -> str:
+    for ident in identifiers:
+        if not ident:
+            continue
+        entry = configured_cameras.get(ident)
+        if entry and entry.name:
+            return entry.name
+    norms = {normalize_camera_id(ident) for ident in identifiers if ident}
+    if not norms:
+        return ""
+    for key, entry in configured_cameras.items():
+        if entry.name and normalize_camera_id(key) in norms:
+            return entry.name
+    return ""
+
+
+def parse_protect_camera_names(
+    cameras: Any,
+    configured_cameras: Mapping[str, CameraContextConfig],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Map Protect camera IDs and MACs to display names, keeping configured aliases ahead."""
+    if not isinstance(cameras, list):
+        raise ValueError("Expected a list of Protect cameras")
+    normalized: dict[str, str] = {}
+    display: dict[str, str] = {}
+    for camera in cameras:
+        if not isinstance(camera, dict):
+            continue
+        raw_id = camera.get("id")
+        camera_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        raw_mac = camera.get("mac")
+        camera_mac = raw_mac.strip() if isinstance(raw_mac, str) else ""
+        if not camera_id and not camera_mac:
+            continue
+        alias = _lookup_configured_camera_name(configured_cameras, camera_id, camera_mac)
+        raw_name = alias or camera.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        clean_name = raw_name.strip()
+        if not clean_name:
+            continue
+        if camera_mac:
+            norm_mac = normalize_camera_id(camera_mac)
+            normalized[norm_mac] = clean_name
+            display[norm_mac] = clean_name
+        if camera_id:
+            normalized[normalize_camera_id(camera_id)] = clean_name
+            display[camera_id] = clean_name
+    return normalized, display
+
+
+async def poll_protect_camera_names(
+    config: Config,
+    on_cameras: Callable[[Any], None],
+) -> None:
+    """Periodically refresh Protect camera names via the Integration API."""
+    controller = config.controller
+    host = controller.host.strip("[]")
+    url = URL.build(
+        scheme="https",
+        host=host,
+        port=PROTECT_API_PORT,
+        path="/proxy/protect/integration/v1/cameras",
+    )
+    fingerprint = None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        while True:
+            try:
+                if fingerprint is None:
+                    digest, _ = await asyncio.to_thread(
+                        load_or_pin_fingerprint,
+                        config.state_dir,
+                        "api",
+                        host,
+                        PROTECT_API_PORT,
+                        configured_fingerprint=controller.api_fingerprint,
+                        auto_pin=controller.auto_pin_tls,
+                    )
+                    fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
+                async with session.get(
+                    url,
+                    headers={"X-API-KEY": controller.api_key},
+                    ssl=fingerprint,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
+                    else:
+                        on_cameras(await response.json())
+            except (OSError, ValueError, aiohttp.ClientError) as exc:
+                LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
+            await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
 
 
 @dataclass
@@ -457,7 +557,7 @@ class AiPortService:
         history: HistoryStore | None = None,
         on_reset: Callable[[], None] | None = None,
         identity: AiPortIdentity | None = None,
-        camera_names: dict[str, str] | None = None,
+        camera_names: tuple[dict[str, str], dict[str, str]] | None = None,
     ) -> None:
         self.config = config
         # Network identity of this port; extra ports share the models passed in above.
@@ -468,6 +568,7 @@ class AiPortService:
         self.face_recognizer = face_recognizer
         self.lpr = lpr
         self.embedder = embedder
+        self.animal_verifier = AnimalVerifier(config.aiport, embedder)
         self.expected_fingerprint = expected_fingerprint
         self.state_dir = config.state_dir / self.identity.state_subdir
         self.store = DeviceStateStore(self.state_dir, self.identity.mac)
@@ -537,9 +638,11 @@ class AiPortService:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
-        # Protect display names keyed by camera MAC. Extra ports share the primary's dict, and
-        # only the primary polls Protect for it.
-        self._protect_camera_names: dict[str, str] = {} if camera_names is None else camera_names
+        # Protect camera names (normalized lookup keys, display keys). Extra ports share the
+        # primary's dicts, and only the primary polls Protect to refresh them.
+        self._protect_camera_names, self._protect_camera_display_names = (
+            ({}, {}) if camera_names is None else camera_names
+        )
         self._state_epoch = 0
         self._adoption_generation = 0
         self._resetting = False
@@ -566,69 +669,34 @@ class AiPortService:
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
 
     def _camera_name(self, device_id: str) -> str:
-        cam = self.config.cameras.get(device_id)
-        if cam and cam.name:
-            return cam.name
-        norm = _camera_key(device_id)
-        for key, entry in self.config.cameras.items():
-            if entry.name and _camera_key(key) == norm:
-                return entry.name
-        return self._protect_camera_names.get(norm, "")
+        return (
+            _lookup_configured_camera_name(self.config.cameras, device_id)
+            or self.lookup_protect_camera_name(device_id)
+        )
+
+    def lookup_protect_camera_name(self, camera_id: str) -> str:
+        return self._protect_camera_names.get(normalize_camera_id(camera_id), "")
+
+    @property
+    def protect_camera_names(self) -> dict[str, str]:
+        return dict(self._protect_camera_display_names)
+
+    @property
+    def paired_protect_camera_names(self) -> dict[str, str]:
+        paired = {normalize_camera_id(cid) for cid in self._cameras}
+        return {
+            cid: name
+            for cid, name in self._protect_camera_display_names.items()
+            if normalize_camera_id(cid) in paired
+        }
 
     def _update_camera_names(self, cameras: Any) -> None:
-        if not isinstance(cameras, list):
-            raise ValueError("Expected a list of Protect cameras")
-        names: dict[str, str] = {}
-        for camera in cameras:
-            if not isinstance(camera, dict) or not isinstance(camera.get("mac"), str):
-                continue
-            # Configured AI Key aliases are keyed by Protect ID; stream-control RPCs use the MAC.
-            camera_id = camera.get("id")
-            alias = self.config.cameras.get(camera_id) if isinstance(camera_id, str) else None
-            name = (alias and alias.name) or camera.get("name")
-            if isinstance(name, str):
-                names[_camera_key(camera["mac"])] = name.strip()
+        names, display = parse_protect_camera_names(cameras, self.config.cameras)
+        # Update in place: extra AI Ports hold references to these dicts.
         self._protect_camera_names.clear()
         self._protect_camera_names.update(names)
-
-    async def _camera_names_loop(self) -> None:
-        """Refresh display names off the pairing path; the stream-control RPCs carry only MACs."""
-        controller = self.config.controller
-        host = controller.host.strip("[]")
-        url = URL.build(
-            scheme="https",
-            host=host,
-            port=PROTECT_API_PORT,
-            path="/proxy/protect/integration/v1/cameras",
-        )
-        fingerprint = None
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            while True:
-                try:
-                    if fingerprint is None:
-                        digest, _ = await asyncio.to_thread(
-                            load_or_pin_fingerprint,
-                            self.config.state_dir,
-                            "api",
-                            host,
-                            PROTECT_API_PORT,
-                            configured_fingerprint=controller.api_fingerprint,
-                            auto_pin=controller.auto_pin_tls,
-                        )
-                        fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
-                    async with session.get(
-                        url,
-                        headers={"X-API-KEY": controller.api_key},
-                        ssl=fingerprint,
-                        allow_redirects=False,
-                    ) as response:
-                        if response.status != 200:
-                            LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
-                        else:
-                            self._update_camera_names(await response.json())
-                except (OSError, ValueError, aiohttp.ClientError) as exc:
-                    LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
-                await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
+        self._protect_camera_display_names.clear()
+        self._protect_camera_display_names.update(display)
 
     @property
     def native_faces_enabled(self) -> bool:
@@ -710,6 +778,7 @@ class AiPortService:
             "lastError": self.last_error,
             "totalSmartEvents": self.total_smart_events,
             "detectorProvider": getattr(self.detector, "active_provider", "unknown"),
+            "animalVerification": self.animal_verifier.status(),
             "analyzeMaxWidth": self.config.aiport.analyze_max_width,
             "audioVadEnabled": bool(self.config.aiport.audio_vad_enabled),
             "audioVad": self.audio_vad.status(),
@@ -1109,7 +1178,8 @@ class AiPortService:
         self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
         if self.config.controller.api_key and self.identity.primary:
             self._camera_names_task = asyncio.create_task(
-                self._camera_names_loop(), name="keystone-aiport-camera-names"
+                poll_protect_camera_names(self.config, self._update_camera_names),
+                name="keystone-aiport-camera-names",
             )
 
     async def _start_mgmt(self) -> None:
@@ -1236,6 +1306,7 @@ class AiPortService:
         if self._upload_session is not None and not self._upload_session.closed:
             await self._upload_session.close()
         self._upload_session = None
+        await self.animal_verifier.close()
         if self._mgmt_runner is not None:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None
@@ -3033,12 +3104,24 @@ class AiPortService:
         while self._active_detections:
             await self._detection_idle.wait()
 
+    async def _detect_objects(
+        self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
+    ) -> list[Detection]:
+        detections = await self.detector.detect(frame)
+        if "animal" in cam.enabled_types and cam.tracker is not None:
+            return await self.animal_verifier.filter(
+                frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
+            )
+        return detections
+
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
         baseline_seeded = False
+        # A late verification must only update the cache of the stream that submitted it.
+        animal_decisions: list[AnimalDecision] = []
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
@@ -3184,7 +3267,7 @@ class AiPortService:
                             baseline_seeded = True
                             last_forced_infer = now_mono
                             with self._live_detection():
-                                dets = await self.detector.detect(frame)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
                             cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
                             continue
 
@@ -3207,7 +3290,7 @@ class AiPortService:
                             snapshot_frame = frame
                             if should_infer:
                                 last_forced_infer = now_mono
-                                dets = await self.detector.detect(frame)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
                                 faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
