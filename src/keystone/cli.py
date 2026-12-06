@@ -203,12 +203,81 @@ def _gallery_report(recognizer) -> dict:
     return report
 
 
+async def _import_protect_faces(cfg: Config, username: str, password: str, args: argparse.Namespace) -> dict:
+    import aiohttp
+
+    from .protect_faces import ProtectFacesClient, import_known_faces
+
+    host = cfg.controller.host.strip("[]")
+    digest, _ = load_or_pin_fingerprint(
+        cfg.state_dir,
+        "api",
+        host,
+        PROTECT_API_PORT,
+        configured_fingerprint=cfg.controller.api_fingerprint,
+        auto_pin=cfg.controller.auto_pin_tls,
+    )
+    netloc = f"[{host}]" if ":" in host else host
+    async with aiohttp.ClientSession(
+        cookie_jar=aiohttp.CookieJar(unsafe=True),  # UniFi OS is usually reached by IP
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as session:
+        client = ProtectFacesClient(
+            session, f"https://{netloc}:{PROTECT_API_PORT}", aiohttp.Fingerprint(bytes.fromhex(digest))
+        )
+        await client.login(username, password)
+        return await import_known_faces(
+            client, Path(cfg.faces.gallery_dir), per_person=args.per_person, dry_run=args.dry_run
+        )
+
+
+def _cmd_faces_import_protect(cfg: Config, args: argparse.Namespace) -> int:
+    import getpass
+
+    username = args.username or os.environ.get(env_var("PROTECT_USERNAME"), "")
+    password = os.environ.get(env_var("PROTECT_PASSWORD"), "")
+    if not username and sys.stdin.isatty():
+        username = input("UniFi OS username: ").strip()
+    if not password and sys.stdin.isatty():
+        password = getpass.getpass("UniFi OS password: ")
+    if not username or not password:
+        print(
+            f"Set --username (or {env_var('PROTECT_USERNAME')}) and {env_var('PROTECT_PASSWORD')}, "
+            "or run interactively.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        summary = asyncio.run(_import_protect_faces(cfg, username, password, args))
+    except PermissionError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    verb = "would save" if args.dry_run else "saved"
+    for name, counts in summary.items():
+        print(
+            f"  {name:<24} {verb} {counts['saved']:<3} "
+            f"(Protect faces {counts['found']}, already imported {counts['existing']})"
+        )
+    if not summary:
+        print("Protect has no named people in Known Faces.")
+    elif not args.dry_run:
+        print(f"Gallery: {cfg.faces.gallery_dir} (the running service picks the photos up automatically)")
+    return 0
+
+
 def _cmd_faces(args: argparse.Namespace) -> int:
     import json as _json
 
+    cfg = load_config(args.config)
+    if args.faces_cmd == "import-protect":
+        _setup_logging(cfg.log_level)
+        return _cmd_faces_import_protect(cfg, args)
+
     from .face import FaceRecognizer, load_image
 
-    cfg = load_config(args.config)
     _setup_logging("WARNING" if args.faces_cmd == "test" and args.json else cfg.log_level)
     recognizer = FaceRecognizer(cfg.faces, acceleration=cfg.acceleration)
     recognizer.analyzer.prepare_sync()
@@ -671,6 +740,19 @@ def main(argv: list[str] | None = None) -> int:
         fp.add_argument("--json", action="store_true", help="Emit JSON")
         if name == "sync":
             fp.add_argument("--force", action="store_true", help="Ignore the cache and re-embed all")
+    fp = faces_sub.add_parser(
+        "import-protect", help="Copy named people from Protect's Known Faces into the gallery"
+    )
+    fp.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    fp.add_argument(
+        "--username",
+        default=None,
+        help=f"UniFi OS local user (or {env_var('PROTECT_USERNAME')}); "
+        f"the password comes from {env_var('PROTECT_PASSWORD')} or a prompt",
+    )
+    fp.add_argument("--per-person", type=int, default=10, help="Face photos to keep per person")
+    fp.add_argument("--dry-run", action="store_true", help="Show what would be saved")
+    fp.add_argument("--json", action="store_true", help="Emit JSON")
     fp = faces_sub.add_parser("test", help="Detect and match faces in images or video files")
     fp.add_argument("paths", nargs="+", help="Image (.jpg/.png/.webp) or video (.mp4) files")
     fp.add_argument("-c", "--config", default=None, help="Path to YAML config file")
