@@ -9,6 +9,7 @@ from aiohttp.test_utils import TestServer
 
 from keystone.protect_faces import (
     ProtectFacesClient,
+    apply_suggestions,
     best_face_crops,
     find_misfiled,
     import_known_faces,
@@ -22,6 +23,7 @@ def _face(cropped_id: str, group_id: str, quality: float, *, by_label: bool = Tr
     thumb = {
         "type": "face",
         "croppedId": cropped_id,
+        "objectId": f"obj-{cropped_id}",
         "labels": [f"group:{group_id}"] if by_label else [],
         "attributes": {"qualityScore": quality},
     }
@@ -61,14 +63,14 @@ def test_best_face_crops_filters_person_and_ranks_by_quality() -> None:
 @pytest.fixture
 async def protect(tmp_path: Path):
     """Fake UniFi OS serving two known people, one with no face sightings."""
-    state = {"logins": 0}
+    state = {"logins": 0, "posts": []}
 
     async def login(request: web.Request) -> web.Response:
         body = await request.json()
         if body.get("password") != "secret":
             return web.json_response({"error": "bad"}, status=401)
         state["logins"] += 1
-        response = web.json_response({"ok": True})
+        response = web.json_response({"ok": True}, headers={"X-CSRF-Token": "csrf-1"})
         response.set_cookie("TOKEN", "t")
         return response
 
@@ -93,7 +95,16 @@ async def protect(tmp_path: Path):
         authed(request)
         return web.Response(body=f"jpeg-{request.match_info['cid']}".encode(), content_type="image/jpeg")
 
+    async def change(request: web.Request) -> web.Response:
+        authed(request)
+        if request.headers.get("X-CSRF-Token") != "csrf-1":
+            raise web.HTTPForbidden()
+        state["posts"].append((request.path.rsplit("/", 1)[-1], await request.json()))
+        return web.json_response({})
+
     app = web.Application()
+    app.router.add_post("/proxy/protect/api/recognition/v2/merge-group", change)
+    app.router.add_post("/proxy/protect/api/recognition/face/assign-group", change)
     app.router.add_post("/api/auth/login", login)
     app.router.add_get("/proxy/protect/api/recognition/face/groups", groups)
     app.router.add_get("/proxy/protect/api/detection-search", search)
@@ -169,6 +180,7 @@ async def test_find_misfiled_flags_faces_matching_someone_else(protect, tmp_path
             "groupId": "g1",
             "filedAs": "Dan Raileanu",
             "croppedId": "c4",
+            "objectId": "obj-c4",
             "looksLike": "Ionut",
             "score": 0.8,
             "ownScore": 0.3,
@@ -178,3 +190,21 @@ async def test_find_misfiled_flags_faces_matching_someone_else(protect, tmp_path
     (tmp_path / "Dan Raileanu").mkdir()
     (tmp_path / "Dan Raileanu" / "protect-c4.jpg").write_bytes(b"x")
     assert await find_misfiled(client, _score_crop, tmp_path, min_similarity=0.45, min_margin=0.1) == []
+
+
+async def test_apply_merges_groups_per_person_and_moves_faces(protect) -> None:
+    client, state = protect
+    await client.login("keystone", "secret")
+    report = {
+        "unnamed": [
+            {"groupId": "u1", "name": "Dan Raileanu"},
+            {"groupId": "u3", "name": "Dan Raileanu"},
+            {"groupId": "u4", "name": "Someone Not In Protect"},
+        ],
+        "misfiled": [{"objectId": "obj-c4", "looksLike": "Ionut"}],
+    }
+    assert await apply_suggestions(client, report) == {"merged": 2, "moved": 1}
+    assert state["posts"] == [
+        ("merge-group", {"fromGroupIds": ["u1", "u3"], "toGroupId": "g1"}),
+        ("assign-group", {"objectIds": ["obj-c4"], "groupId": "g2"}),
+    ]
