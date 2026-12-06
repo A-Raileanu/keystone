@@ -54,12 +54,14 @@ NAME_RULES = (
 
 DEFAULT_SYSTEM_PROMPT = (
     "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
-    "Multiple images or F1/F2/F3 panels are chronological frames (earliest to latest); compare positions for motion "
-    "(driving past, turning in, pulling out, walking, parked). Only say parked if stationary across frames or unmistakable.\n"
-    "Use layout hints for direction and related sightings to carry over details "
+    "Describe what subjects are and look like, not what they do. State only clearly visible details — "
+    "vehicles: color, brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (no guessed models); "
+    "people: clothing colors, accessories, carried items; animals: species, color. "
+    "Add any clear action last, briefly.\n"
+    "Multiple images or F1/F2/F3 panels are chronological frames (earliest to latest); "
+    "only say parked if stationary across frames or unmistakable.\n"
+    "Use layout hints and related sightings to carry over details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
-    "State only clearly visible details — vehicles: color, brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (no guessed models); "
-    "people: clothing, accessories, action; animals: species, color.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
     '"subjects":["person"|"vehicle"|"animal"|"package"],'
@@ -100,8 +102,9 @@ _JSON_SCHEMA: dict[str, Any] = {
 
 _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
-    "Write one concrete sentence (<= 22 words) describing clearly visible details: "
-    "vehicle color/make/type, person clothing/accessories/action, or animal species/color. "
+    "Write one concrete sentence (<= 22 words) describing what the subjects are and look like: "
+    "vehicle color/make/type, person clothing/accessories/carried items, or animal species/color; "
+    "add any clear action last, briefly. "
     "Do not guess parked vs moving from a single still unless unmistakable. "
     "Use camera layout hints for direction and related-camera sightings to carry over specific details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"

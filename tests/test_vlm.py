@@ -161,6 +161,10 @@ def test_compact_prompt_rules_and_schema_compatibility():
     assert NAME_RULES.strip() in DEFAULT_SYSTEM_PROMPT
     assert NAME_RULES.strip() in _SUMMARY_SYSTEM_PROMPT
     assert "chronological frames" in DEFAULT_SYSTEM_PROMPT
+    # Descriptions lead with appearance; the action is a brief afterthought
+    for prompt in (DEFAULT_SYSTEM_PROMPT, _SUMMARY_SYSTEM_PROMPT):
+        assert "look like" in prompt
+        assert "clear action last" in prompt
     assert "Model Y" not in DEFAULT_SYSTEM_PROMPT
     assert "compact single-line JSON" in DEFAULT_SYSTEM_PROMPT
     assert "omit empty keys" in DEFAULT_SYSTEM_PROMPT.lower()
