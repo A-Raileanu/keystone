@@ -1,4 +1,4 @@
-"""Copy named people from UniFi Protect's Known Faces into the local face gallery.
+"""Read UniFi Protect's face groups: import Known Faces, and suggest names for the rest.
 
 Protect's Integration API has no face endpoints, so this signs in to UniFi OS with a local
 user (cookie session) and reads the same private endpoints the Protect web UI uses:
@@ -10,13 +10,17 @@ user (cookie session) and reads the same private endpoints the Protect web UI us
 
 The best crops (by Protect's ``qualityScore``) land in ``<gallery_dir>/<Name>/protect-<id>.jpg``,
 which the running service picks up on its next gallery refresh.
+
+Suggestions score crops against that gallery and never write to Protect: unnamed groups get a
+likely name, and faces Protect filed under one person that match another are flagged.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +32,9 @@ PROTECT_API = "/proxy/protect/api"
 GROUP_PAGE_SIZE = 100
 SEARCH_LIMIT = 100
 FILE_PREFIX = "protect-"
+
+# Per-person gallery scores for one face crop (best first), or None if the crop has no usable face.
+CropScorer = Callable[[bytes], "list[tuple[str, float]] | None"]
 
 
 def person_dir_name(name: str) -> str | None:
@@ -80,23 +87,28 @@ class ProtectFacesClient:
                 raise PermissionError("UniFi OS rejected the username or password")
             response.raise_for_status()
 
-    async def known_people(self) -> list[dict[str, Any]]:
-        people: list[dict[str, Any]] = []
+    async def face_groups(self, labels: str = "") -> list[dict[str, Any]]:
+        """All face groups matching ``labels`` (``groupType:known`` for named people)."""
+        groups: list[dict[str, Any]] = []
         page = 1
         while True:
             params = {
-                "labels": "groupType:known",
+                "labels": labels,
                 "orderBy": "name",
                 "orderDirection": "asc",
                 "pageSize": str(GROUP_PAGE_SIZE),
                 "page": str(page),
             }
             async with await self._get("/recognition/face/groups", params) as response:
-                groups = (await response.json()).get("groups") or []
-            people.extend(g for g in groups if g.get("id") and (g.get("name") or "").strip())
-            if len(groups) < GROUP_PAGE_SIZE:
-                return people
+                batch = (await response.json()).get("groups") or []
+            groups.extend(g for g in batch if g.get("id"))
+            if len(batch) < GROUP_PAGE_SIZE:
+                return groups
             page += 1
+
+    async def known_people(self) -> list[dict[str, Any]]:
+        groups = await self.face_groups("groupType:known")
+        return [g for g in groups if (g.get("name") or "").strip()]
 
     async def face_events(self, group_id: str) -> list[dict[str, Any]]:
         params = [
@@ -150,3 +162,104 @@ async def import_known_faces(
             saved += 1
         summary[folder] = {"found": len(crops), "existing": len(existing), "saved": saved}
     return summary
+
+
+def rank_people(crop_scores: list[list[tuple[str, float]]]) -> list[tuple[str, float]]:
+    """Mean score per person over several crops (a person missing from a crop counts as 0)."""
+    totals: dict[str, float] = {}
+    for scores in crop_scores:
+        for name, score in scores:
+            totals[name] = totals.get(name, 0.0) + score
+    return sorted(((n, t / len(crop_scores)) for n, t in totals.items()), key=lambda x: -x[1])
+
+
+async def _score_crops(
+    client: ProtectFacesClient, score_crop: CropScorer, cropped_ids: Iterable[str]
+) -> list[tuple[str, list[tuple[str, float]]]]:
+    scored = []
+    for cropped_id in cropped_ids:
+        try:
+            data = await client.face_crop(cropped_id)
+        except aiohttp.ClientError as exc:
+            LOG.warning("Skipping face %s (%s)", cropped_id, exc)
+            continue
+        scores = await asyncio.to_thread(score_crop, data)
+        if scores:
+            scored.append((cropped_id, scores))
+    return scored
+
+
+async def suggest_unnamed(
+    client: ProtectFacesClient,
+    score_crop: CropScorer,
+    *,
+    min_similarity: float,
+    min_margin: float,
+    per_group: int = 5,
+) -> list[dict[str, Any]]:
+    """Likely names for Protect's unnamed face groups, most confident first."""
+    suggestions = []
+    for group in await client.face_groups():
+        if (group.get("name") or "").strip():
+            continue
+        crops = best_face_crops(await client.face_events(group["id"]), group["id"])[:per_group]
+        scored = await _score_crops(client, score_crop, crops)
+        if not scored:
+            continue
+        ranked = rank_people([scores for _, scores in scored])
+        name, score = ranked[0]
+        margin = score - (ranked[1][1] if len(ranked) > 1 else 0.0)
+        if score >= min_similarity and margin >= min_margin:
+            suggestions.append(
+                {
+                    "groupId": group["id"],
+                    "name": name,
+                    "score": round(score, 3),
+                    "margin": round(margin, 3),
+                    "facesScored": len(scored),
+                    "detections": group.get("detectionsCount"),
+                }
+            )
+    return sorted(suggestions, key=lambda s: -s["score"])
+
+
+async def find_misfiled(
+    client: ProtectFacesClient,
+    score_crop: CropScorer,
+    gallery_dir: Path,
+    *,
+    min_similarity: float,
+    min_margin: float,
+    per_person: int = 30,
+) -> list[dict[str, Any]]:
+    """Faces Protect filed under a named person that clearly match someone else in the gallery.
+
+    Crops already copied into that person's gallery folder are skipped: they would match
+    themselves. ``keystone faces list`` reports weak gallery references instead.
+    """
+    misfiled = []
+    for person in await client.known_people():
+        folder = person_dir_name(person["name"])
+        if folder is None:
+            continue
+        imported = {p.stem.removeprefix(FILE_PREFIX) for p in (gallery_dir / folder).glob(f"{FILE_PREFIX}*.jpg")}
+        crops = [
+            cid
+            for cid in best_face_crops(await client.face_events(person["id"]), person["id"])
+            if cid not in imported
+        ][:per_person]
+        for cropped_id, scores in await _score_crops(client, score_crop, crops):
+            best_name, best_score = scores[0]
+            own = next((score for name, score in scores if name == folder), 0.0)
+            if best_name != folder and best_score >= min_similarity and best_score - own >= min_margin:
+                misfiled.append(
+                    {
+                        "groupId": person["id"],
+                        "filedAs": folder,
+                        "croppedId": cropped_id,
+                        "looksLike": best_name,
+                        "score": round(best_score, 3),
+                        "ownScore": round(own, 3),
+                    }
+                )
+    return misfiled

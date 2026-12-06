@@ -10,8 +10,11 @@ from aiohttp.test_utils import TestServer
 from keystone.protect_faces import (
     ProtectFacesClient,
     best_face_crops,
+    find_misfiled,
     import_known_faces,
     person_dir_name,
+    rank_people,
+    suggest_unnamed,
 )
 
 
@@ -36,6 +39,11 @@ def test_person_dir_name_is_one_safe_component() -> None:
     assert person_dir_name("../etc/passwd") == "etc passwd"
     assert person_dir_name("a\\b") == "a b"
     assert person_dir_name(" .. ") is None
+
+
+def test_rank_people_averages_over_crops() -> None:
+    ranked = rank_people([[("Dan", 0.8), ("Ionut", 0.4)], [("Dan", 0.6)]])
+    assert ranked == [("Dan", 0.7), ("Ionut", 0.2)]
 
 
 def test_best_face_crops_filters_person_and_ranks_by_quality() -> None:
@@ -70,16 +78,16 @@ async def protect(tmp_path: Path):
 
     async def groups(request: web.Request) -> web.Response:
         authed(request)
-        assert request.query["labels"] == "groupType:known"
-        return web.json_response(
-            {"groups": [{"id": "g1", "name": "Dan Raileanu"}, {"id": "g2", "name": "Ionut"}]}
-        )
+        known = [{"id": "g1", "name": "Dan Raileanu"}, {"id": "g2", "name": "Ionut"}]
+        unnamed = [{"id": "u1", "name": None, "detectionsCount": 3}, {"id": "u2", "name": ""}]
+        assert request.query["labels"] in ("groupType:known", "")
+        return web.json_response({"groups": known if request.query["labels"] else known + unnamed})
 
     async def search(request: web.Request) -> web.Response:
         authed(request)
         group = request.query.getall("labels")[0].removeprefix("group:")
-        events = [_event(*(_face(f"c{i}", "g1", i) for i in range(5)))] if group == "g1" else []
-        return web.json_response({"events": events})
+        crops = {"g1": [f"c{i}" for i in range(5)], "u1": ["u1a", "u1b"], "u2": ["u2a"]}.get(group, [])
+        return web.json_response({"events": [_event(*(_face(c, group, i) for i, c in enumerate(crops)))]})
 
     async def thumbnail(request: web.Request) -> web.Response:
         authed(request)
@@ -128,3 +136,45 @@ async def test_login_rejects_bad_password(protect) -> None:
     with pytest.raises(PermissionError):
         await client.login("keystone", "wrong")
     assert state["logins"] == 0
+
+
+# Crop bytes are "jpeg-<croppedId>"; scores per crop for the suggestion tests.
+CROP_SCORES = {
+    "u1a": [("Dan Raileanu", 0.7), ("Ionut", 0.2)],
+    "u1b": [("Dan Raileanu", 0.6), ("Ionut", 0.3)],
+    "u2a": [("Dan Raileanu", 0.5), ("Ionut", 0.45)],  # too close to call
+    "c4": [("Ionut", 0.8), ("Dan Raileanu", 0.3)],  # filed under Dan, looks like Ionut
+}
+
+
+def _score_crop(data: bytes) -> list[tuple[str, float]] | None:
+    return CROP_SCORES.get(data.decode().removeprefix("jpeg-"), [("Dan Raileanu", 0.9)])
+
+
+async def test_suggest_unnamed_keeps_confident_matches(protect) -> None:
+    client, _ = protect
+    await client.login("keystone", "secret")
+    suggestions = await suggest_unnamed(client, _score_crop, min_similarity=0.45, min_margin=0.1)
+    assert suggestions == [
+        {"groupId": "u1", "name": "Dan Raileanu", "score": 0.65, "margin": 0.4, "facesScored": 2, "detections": 3}
+    ]
+
+
+async def test_find_misfiled_flags_faces_matching_someone_else(protect, tmp_path: Path) -> None:
+    client, _ = protect
+    await client.login("keystone", "secret")
+    misfiled = await find_misfiled(client, _score_crop, tmp_path, min_similarity=0.45, min_margin=0.1)
+    assert misfiled == [
+        {
+            "groupId": "g1",
+            "filedAs": "Dan Raileanu",
+            "croppedId": "c4",
+            "looksLike": "Ionut",
+            "score": 0.8,
+            "ownScore": 0.3,
+        }
+    ]
+
+    (tmp_path / "Dan Raileanu").mkdir()
+    (tmp_path / "Dan Raileanu" / "protect-c4.jpg").write_bytes(b"x")
+    assert await find_misfiled(client, _score_crop, tmp_path, min_similarity=0.45, min_margin=0.1) == []
