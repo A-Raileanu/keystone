@@ -75,9 +75,8 @@ _OCCUPANCY_RULE = (
 
 DEFAULT_SYSTEM_PROMPT = (
     "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
-    "Describe what subjects are and look like, not what they do. State only clearly visible details: "
-    "color, badged make, body type, carrier, clothing colors, accessories, carried items, species. "
-    "Add any clear action last, briefly.\n"
+    "Describe what subjects look like (color, badged make, body type, carrier, clothing, "
+    "accessories, carried items, species); any clear action last.\n"
     "Compare chronological frames. If a vehicle changes position, describe its motion "
     "(driving past, turning, entering, exiting). Say parked only if stationary across all frames.\n"
     f"{_OCCUPANCY_RULE}\n"
