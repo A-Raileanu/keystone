@@ -155,6 +155,9 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                             {[cam.showId ? cam.id : "", cam.port ?? ""].filter(Boolean).join(" · ")}
                           </p>
                         )}
+                        {cam.relayWarning && (
+                          <SoftBadge tone="warn" className="mt-0.5" title={cam.relayWarning}>H.264 required</SoftBadge>
+                        )}
                       </div>
                     </div>
                   </TableCell>

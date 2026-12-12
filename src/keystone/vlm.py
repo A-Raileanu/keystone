@@ -5,19 +5,35 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import Any
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
-from .config import VisionConfig
+from .config import AccelerationConfig, VisionConfig
+from .taxonomy import (
+    AMBIGUOUS_VEHICLE_MAKES,
+    PROTECT_VEHICLE_MAKES,
+    VEHICLE_MAKE_SHORT_NAMES,
+    VEHICLE_TYPE_WORDS,
+)
+from .text_utils import contains_token_sequence, fold_accents, tokenize_words
+
+if TYPE_CHECKING:
+    from .vlm_openvino import OpenVinoCaptioner
 
 LOG = logging.getLogger(__name__)
+
+_WORD_OR_STOP_RE = re.compile(r"[A-Za-z]+|[.!?]")
+_UNAMBIGUOUS_VEHICLE_MAKES = PROTECT_VEHICLE_MAKES - AMBIGUOUS_VEHICLE_MAKES
 
 VISION_FRAME_LAYOUTS = ("separate", "strip", "hybrid")
 VISION_MULTIMODAL_CONTENT_ORDERS = ("text-first", "image-first")
@@ -48,26 +64,31 @@ def normalize_vision_option(option: str, value: str, choices: tuple[str, ...]) -
 
 NAME_RULES = (
     "Never guess, infer, or invent a person's name. Only if a 'Known people' line is provided may you "
-    "refer to those listed people by name (e.g. 'Alex walks up to the front door'), and only for the "
+    "refer to those listed people by name, and only for the "
     "person in the frames that the line refers to; describe everyone else generically.\n"
+)
+
+_OCCUPANCY_RULE = (
+    "Mention occupants only if visible. Never call a moving vehicle empty, unoccupied, "
+    'or say "no occupants" (even "no occupants visible"). Never infer absence through windows or panels.'
 )
 
 DEFAULT_SYSTEM_PROMPT = (
     "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
-    "Describe what subjects are and look like, not what they do. State only clearly visible details — "
-    "vehicles: color, brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (no guessed models); "
-    "people: clothing colors, accessories, carried items; animals: species, color. "
+    "Describe what subjects are and look like, not what they do. State only clearly visible details: "
+    "color, badged make, body type, carrier, clothing colors, accessories, carried items, species. "
     "Add any clear action last, briefly.\n"
-    "Multiple images or F1/F2/F3 panels are chronological frames (earliest to latest); "
-    "only say parked if stationary across frames or unmistakable.\n"
-    "Use layout hints and related sightings to carry over details "
+    "Compare chronological frames. If a vehicle changes position, describe its motion "
+    "(driving past, turning, entering, exiting). Say parked only if stationary across all frames.\n"
+    f"{_OCCUPANCY_RULE}\n"
+    "Use layout hints for direction and related sightings for details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
     '"subjects":["person"|"vehicle"|"animal"|"package"],'
     '"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}\n'
-    "subjects: classes in description ([] if empty). animals: visible species ([] if none). "
-    "vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.\n"
+    "subjects: described classes ([] if empty). animals: visible species. "
+    "vehicle_interaction for people: occupant (visible in/entering/exiting), passing (near vehicle), else none.\n"
     "attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys."
 )
 
@@ -106,6 +127,7 @@ _SUMMARY_SYSTEM_PROMPT = (
     "vehicle color/make/type, person clothing/accessories/carried items, or animal species/color; "
     "add any clear action last, briefly. "
     "Do not guess parked vs moving from a single still unless unmistakable. "
+    f"{_OCCUPANCY_RULE} "
     "Use camera layout hints for direction and related-camera sightings to carry over specific details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
     f"{NAME_RULES}"
@@ -132,14 +154,29 @@ class VisionResult:
     vehicle_interaction: str | None = None
 
 
+def _clean_prompt_labels(labels: list[str] | None) -> list[str]:
+    return [" ".join(str(label).split()) for label in (labels or []) if str(label).strip()]
+
+
 def build_people_line(people: list[str] | None) -> str:
     """Render the verified-identity line injected into the user prompt ('' when none)."""
-    cleaned = [" ".join(str(p).split()) for p in (people or []) if str(p).strip()]
+    cleaned = _clean_prompt_labels(people)
     if not cleaned:
         return ""
     return (
         "Known people: " + "; ".join(cleaned) + ". Use the name naturally as the subject "
         "(e.g. 'NAME walks to the door') for that person; do not name anyone else."
+    )
+
+
+def build_vehicles_line(vehicles: list[str] | None) -> str:
+    """Render vehicle labels separately from verified person names."""
+    cleaned = _clean_prompt_labels(vehicles)
+    if not cleaned:
+        return ""
+    return (
+        "Known vehicles: " + "; ".join(cleaned) + ". Use the label naturally for that vehicle only; "
+        "do not name any person unless listed under 'Known people'."
     )
 
 
@@ -250,8 +287,77 @@ def _strip_think_and_fences(text: str) -> str:
     return _FENCE_RE.sub("", _THINK_RE.sub("", text).strip()).strip()
 
 
-def parse_vision_output(raw_text: str) -> VisionResult:
-    """Parse structured JSON from VLM output, tolerating fenced JSON or plain text."""
+def _ground_vehicle_makes(
+    description: str, tags: list[str], attrs: dict[str, str], subjects: list[str] | None
+) -> tuple[list[str], dict[str, str]]:
+    """Drop vehicle makes the English description doesn't name, from tags and ``vehicle_make``.
+
+    Small models fill tags and vehicle_make with plausible brands for unbadged cars
+    (a "ford" tag on "A blue car drives past"). The sentence is the model's committed claim.
+    """
+    words = _make_words(description)
+    named = set(words)
+    tag_words = [set(_make_words(tag)) for tag in tags]
+    vehicle_seen = (
+        "vehicle" in (subjects or ())
+        or any(key.startswith("vehicle_") and key != "vehicle_make" for key in attrs)
+        or not VEHICLE_TYPE_WORDS.isdisjoint(named.union(*tag_words))
+    )
+    without_make = {k: v for k, v in attrs.items() if k != "vehicle_make"}
+    if not vehicle_seen:  # "ram" on a sheep is not a make, and vehicle_make can't vouch for itself.
+        return [
+            tag for tag, ws in zip(tags, tag_words, strict=True) if ws & _UNAMBIGUOUS_VEHICLE_MAKES <= named
+        ], without_make
+    # A shared body type ("Ford SUV" on "silver SUV") is no support.
+    make = _without_types(_make_words(attrs.get("vehicle_make", "")))
+    if known := set(make) & PROTECT_VEHICLE_MAKES:
+        # A known make must itself be named, and an ambiguous one as a name: "a Jaguar", not "a jaguar".
+        supported = known <= named and known & AMBIGUOUS_VEHICLE_MAKES <= _proper_nouns(description)
+    else:  # An unlisted make must be named in full: "Great Wall", not a brick wall.
+        supported = contains_token_sequence(_without_types(words), make)
+    if not supported:
+        attrs = without_make
+    # A rejected unlisted make takes its tags too: "great wall" is not one Protect tags.
+    unnamed = set() if supported or known else set(make) - named
+    return [
+        tag
+        for tag, ws in zip(tags, tag_words, strict=True)
+        if ws & PROTECT_VEHICLE_MAKES <= named and ws.isdisjoint(unnamed)
+    ], attrs
+
+
+def _make_words(text: str) -> list[str]:
+    """Words of ``text``, accents folded and make aliases spelled out ("Chevy" is "chevrolet").
+
+    Protect writes two-word makes as one ("landrover"), so those pairs are added joined.
+    """
+    words = [VEHICLE_MAKE_SHORT_NAMES.get(word, word) for word in tokenize_words(fold_accents(text))]
+    return words + [a + b for a, b in pairwise(words) if a + b in PROTECT_VEHICLE_MAKES]
+
+
+def _proper_nouns(text: str) -> set[str]:
+    """Words ``text`` capitalizes mid-sentence, lowercased: "jaguar" in "A Jaguar parks", not "Jaguar parks"."""
+    nouns: set[str] = set()
+    sentence_start = True
+    for token in _WORD_OR_STOP_RE.findall(fold_accents(text)):
+        if token in ".!?":
+            sentence_start = True
+            continue
+        if not sentence_start and token[0].isupper():
+            nouns.add(token.lower())
+        sentence_start = False
+    return nouns
+
+
+def _without_types(words: list[str]) -> list[str]:
+    return [word for word in words if word not in VEHICLE_TYPE_WORDS]
+
+
+def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -> VisionResult:
+    """Parse structured JSON from VLM output, tolerating fenced JSON or plain text.
+
+    Vehicle makes are checked against the description only when it is English.
+    """
     raw = (raw_text or "").strip()
     if not raw:
         raise ValueError("Vision model returned empty output")
@@ -346,6 +452,8 @@ def parse_vision_output(raw_text: str) -> VisionResult:
         norm_interaction = raw_interaction.strip().lower()
         if norm_interaction in _VEHICLE_INTERACTION_SET:
             vehicle_interaction = norm_interaction
+    if desc and description_is_english:
+        tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
     return VisionResult(
@@ -459,15 +567,50 @@ def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _openai_chat_urls(base_url: str) -> tuple[str, str | None]:
+    """Resolve the chat URL and, for a custom prefix, the legacy /v1 fallback."""
+    base = urlsplit(base_url)._replace(fragment="")
+    path = base.path.rstrip("/")
+    chat_path = "/chat/completions"
+    if path.endswith(chat_path):
+        return base._replace(path=path).geturl(), None
+    url = base._replace(path=f"{path or '/v1'}{chat_path}").geturl()
+    if not path or path.endswith("/v1"):
+        return url, None
+    return url, base._replace(path=f"{path}/v1{chat_path}").geturl()
+
+
 class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
 
-class VisionClient:
-    """Async VLM client supporting Ollama, OpenAI-compatible, and Anthropic APIs."""
+async def _post_with_retry(
+    session: aiohttp.ClientSession, url: str, payload: dict[str, Any], headers: dict[str, str] | None
+) -> aiohttp.ClientResponse:
+    """Send a vision POST, retrying once if the connection drops before response headers."""
+    try:
+        return await session.post(url, json=payload, headers=headers)
+    except aiohttp.ClientConnectorError:
+        raise
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
+        # aiohttp error messages can include the full URL or partial response headers.
+        error = type(exc).__name__
+        if isinstance(exc, aiohttp.ClientOSError) and exc.errno is not None:
+            error += f": {os.strerror(exc.errno)}"
+        LOG.warning("Transient vision POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
+    return await session.post(url, json=payload, headers=headers)
 
-    def __init__(self, config: VisionConfig) -> None:
+
+class VisionClient:
+    """Async VLM client: Ollama, OpenAI-compatible and Anthropic APIs, or a built-in OpenVINO model."""
+
+    def __init__(self, config: VisionConfig, *, acceleration: AccelerationConfig | None = None) -> None:
         self.config = config
+        self.local: OpenVinoCaptioner | None = None
+        if self.enabled and config.provider.lower() == "openvino":
+            from .vlm_openvino import OpenVinoCaptioner
+
+            self.local = OpenVinoCaptioner(config, acceleration)
         self.auth_error: str | None = None
         self._api_key = ""
         if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
@@ -476,6 +619,7 @@ class VisionClient:
         # Request changes each model's OpenAI-compatible server asked for, per response_format
         # sent (see _OPENAI_FIXES): a server can reject the event schema but accept the summary one.
         self._openai_fixes: dict[tuple[str, str], set[str]] = {}
+        self._openai_last_url: str | None = None
         # A retry that reached the backend confirms it accepts the larger budget.
         self._reasoning_model: str | None = None
 
@@ -496,6 +640,26 @@ class VisionClient:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        if self.local is not None:
+            self.local.close()
+
+    def begin_shutdown(self) -> None:
+        """Tell a built-in model load in its worker thread to stop at its next stage."""
+        if self.local is not None:
+            self.local.begin_shutdown()
+
+    async def prepare(self) -> None:
+        """Download and load the built-in model ahead of the first caption (no-op for remote providers)."""
+        if self.local is not None:
+            await self.local.prepare()
+
+    @property
+    def ready(self) -> bool:
+        return self.enabled and not self.auth_error and (self.local is None or self.local.state == "ready")
+
+    @property
+    def last_error(self) -> str | None:
+        return self.auth_error or (self.local.last_error if self.local is not None else None)
 
     async def describe(
         self,
@@ -506,12 +670,13 @@ class VisionClient:
         hint: str = "",
         summary_only: bool = False,
         people: list[str] | None = None,
+        vehicles: list[str] | None = None,
         focus_objects: list[str] | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
-        ``people`` lists verified identities (e.g. "Alex (identified by face recognition)");
-        when empty the model is told nothing about names and must describe people generically.
+        ``people`` lists verified person identities. ``vehicles`` lists vehicle labels,
+        including plate reads. The prompt permits personal names only from ``people``.
         """
         if not self.enabled:
             raise RuntimeError("Vision provider is disabled")
@@ -606,10 +771,12 @@ class VisionClient:
                     " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
                     "and attribute values in lowercase English."
                 )
-        b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
         people_line = build_people_line(people)
         if people_line:
             user_prompt += f"\n{people_line}"
+        vehicles_line = build_vehicles_line(vehicles)
+        if vehicles_line:
+            user_prompt += f"\n{vehicles_line}"
         focus_line = build_focus_line(focus_objects)
         if focus_line:
             user_prompt += f"\n{focus_line}"
@@ -623,6 +790,7 @@ class VisionClient:
             )
 
         provider = self.config.provider.lower()
+        b64_images = [] if self.local is not None else [base64.b64encode(img).decode("ascii") for img in prepared]
         if provider == "ollama":
             raw_text = await self._call_ollama(
                 system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
@@ -635,10 +803,16 @@ class VisionClient:
             raw_text = await self._call_anthropic(
                 system_prompt, user_prompt, b64_images, max_tokens=max_tokens
             )
+        elif self.local is not None:
+            raw_text = await self.local.generate(
+                system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
+            )
         else:
             raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
 
-        return parse_vision_output(raw_text)
+        return parse_vision_output(
+            raw_text, description_is_english=not self.config.localized_description_language
+        )
 
     async def _call_ollama(
         self,
@@ -681,8 +855,7 @@ class VisionClient:
         schema: dict[str, Any] = _JSON_SCHEMA,
         max_tokens: int | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
-        url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+        url, fallback_url = _openai_chat_urls(self.config.base_url)
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         images: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
@@ -721,7 +894,9 @@ class VisionClient:
             payload["max_tokens"] = budget
             for fix in self._openai_fixes.get(fix_key, ()):
                 _OPENAI_FIXES[fix][1](payload)
-            return _openai_answer(await self._post_openai(url, payload, headers, fix_key))
+            return _openai_answer(
+                await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
+            )
 
         return await self._complete(send, max_tokens or self.config.max_tokens)
 
@@ -770,7 +945,7 @@ class VisionClient:
         self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
     ) -> dict[str, Any]:
         session = await self._get_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
+        async with await _post_with_retry(session, url, payload, headers) as resp:
             self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
@@ -778,17 +953,35 @@ class VisionClient:
             return await resp.json()
 
     async def _post_openai(
-        self, url: str, payload: dict[str, Any], headers: dict[str, str], fix_key: tuple[str, str]
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        fix_key: tuple[str, str],
+        *,
+        fallback_url: str | None,
     ) -> dict[str, Any]:
         session = await self._get_session()
+        if fallback_url is not None and fallback_url == self._openai_last_url:
+            url, fallback_url = fallback_url, url
+        first_404: str | None = None
         fixes: list[str] = []
         while True:
-            async with session.post(url, json=payload, headers=headers) as resp:
+            async with await _post_with_retry(session, url, payload, headers) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
+                    data = await resp.json()
+                    self._openai_last_url = url
                     self._openai_fixes.setdefault(fix_key, set()).update(fixes)
-                    return await resp.json()
+                    return data
                 body = await resp.text()
+                if resp.status == 404:
+                    if fallback_url is not None:
+                        first_404 = body
+                        url, fallback_url = fallback_url, None
+                        continue
+                    if first_404 is not None:
+                        body = first_404
                 fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
                 if fix is None:
                     raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body[:300]}")
