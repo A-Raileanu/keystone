@@ -6,8 +6,11 @@ import asyncio
 import enum
 import hashlib
 import json
+import logging
 import re
 import sys
+import threading
+import time
 import types
 from io import BytesIO
 from pathlib import Path
@@ -527,6 +530,121 @@ async def test_describe_tiles_frames_and_sends_the_schema(tmp_path: Path, fake_o
         await client.close()
 
 
+@pytest.mark.parametrize("with_metrics", [True, False])
+async def test_caption_debug_logs_timing_and_available_metrics(tmp_path, fake_openvino, caplog, with_metrics):
+    class PerfMetrics:
+        def get_generate_duration(self):
+            return types.SimpleNamespace(mean=137.0, std=0.0)
+
+        def get_vision_encoding_duration(self):
+            return types.SimpleNamespace(mean=19.0, std=0.0)
+
+        def get_prepare_embeddings_duration(self):
+            raise RuntimeError("metric unavailable")
+
+        def get_ttft(self):
+            return types.SimpleNamespace(mean=43.0, std=0.0)
+
+        def get_tpot(self):
+            return types.SimpleNamespace(mean=8.0, std=0.0)
+
+        def get_throughput(self):
+            return types.SimpleNamespace(mean=125.0, std=0.0)
+
+        def get_num_input_tokens(self):
+            return 317
+
+        def get_num_generated_tokens(self):
+            return 11
+
+    class Pipeline(FakePipeline):
+        def generate(self, *args, **kwargs):
+            result = super().generate(*args, **kwargs)
+            if with_metrics:
+                result.perf_metrics = PerfMetrics()
+            return result
+
+    client = VisionClient(VisionConfig(provider="openvino", model=_local_model(tmp_path)))
+    client.local.pipeline_factory = Pipeline
+    try:
+        await client.prepare()
+        with caplog.at_level(logging.DEBUG, logger="keystone.vlm_openvino"):
+            result = await client.describe([_jpeg()], hint="private prompt")
+        assert result.description == json.loads(ANSWER)["description"]
+        [line] = [record.message for record in caplog.records if record.name == "keystone.vlm_openvino"
+                  and record.levelno == logging.DEBUG]
+        assert re.search(r"wall=\d+\.\d+ms\b", line)
+        assert "device=GPU" in line and "structured=True" in line and "chars=" in line
+        assert result.description not in line and "private prompt" not in line
+        if with_metrics:
+            for field in ("generate=137.0ms", "vision=19.0ms", "ttft=43.0ms", "tpot=8.0ms",
+                          "throughput=125.0tok/s", "tokens=317/11"):
+                assert field in line
+        else:
+            assert "generate=" not in line
+        assert "embed=" not in line
+    finally:
+        await client.close()
+
+
+async def test_slow_healthy_gpu_caption_does_not_trip_onnx_hang_timeout(
+    tmp_path: Path, fake_openvino, watchdog, monkeypatch: pytest.MonkeyPatch
+):
+    from keystone import ort_runtime
+
+    wd, exits = watchdog
+
+    def factory(path: str, device: str, props: dict[str, Any]) -> FakePipeline:
+        return FakePipeline(path, device, props, tokens=4, token_delay=0.03)
+
+    client = VisionClient(VisionConfig(provider="openvino", model=_local_model(tmp_path)))
+    client.local.pipeline_factory = factory
+    try:
+        await client.prepare()
+        monkeypatch.setattr(ort_runtime, "_GPU_RUN_HANG_TIMEOUT_S", 0.05)
+        result = await client.describe([_jpeg()])
+        assert result.description == json.loads(ANSWER)["description"]
+        assert client.ready and exits == [] and wd.status()["lossDetectedAt"] is None
+    finally:
+        await client.close()
+
+
+async def test_stuck_warmup_on_gpu_triggers_watchdog(
+    tmp_path: Path, fake_openvino, watchdog, monkeypatch: pytest.MonkeyPatch
+):
+    from keystone import ort_runtime
+
+    wd, exits = watchdog
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+
+    def restart(code: int) -> None:
+        exits.append(code)
+        exited.set()
+
+    wd.handler = restart
+    monkeypatch.setattr(ort_runtime, "_GPU_RUN_HANG_TIMEOUT_S", 0.05)
+
+    class HungWarmupPipeline(FakePipeline):
+        def generate(self, user, images, generation_config, streamer):
+            entered.set()
+            release.wait(5)
+            return super().generate(user, images, generation_config, streamer)
+
+    client = VisionClient(VisionConfig(provider="openvino", model=_local_model(tmp_path)))
+    client.local.pipeline_factory = HungWarmupPipeline
+    task = asyncio.create_task(client.prepare())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(exited.wait, 2)
+        assert exits == [75]
+        assert wd.status()["lossModel"] == client.local.label
+        assert ort_runtime.inference_health()[client.local.label]["failing"] is True
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+        await client.close()
+
+
 async def test_cancelled_caption_stops_generation_and_frees_the_model(tmp_path: Path, fake_openvino):
     pipes: list[FakePipeline] = []
 
@@ -550,6 +668,80 @@ async def test_cancelled_caption_stops_generation_and_frees_the_model(tmp_path: 
         assert pipes[0].cancelled
         assert asyncio.get_running_loop().time() - started < 1.0  # did not wait for 400 tokens
     finally:
+        cap.close()
+
+
+class StuckPipeline(FakePipeline):
+    """Warms up, then blocks in generate() without a token, like a GPU fence that never signals."""
+
+    release = None  # threading.Event, set by the test
+    started = None  # threading.Event, set once a caption is blocked
+
+    def generate(self, user, images, generation_config, streamer):
+        if self.calls:
+            self.calls.append({})
+            if self.started is not None:
+                self.started.set()
+            self.release.wait(10)
+            return _Result(self.text)
+        return super().generate(user, images, generation_config, streamer)
+
+
+async def test_stuck_caption_is_reported_restarts_and_later_captions_fail_fast(
+    tmp_path: Path, fake_openvino, watchdog, monkeypatch: pytest.MonkeyPatch
+):
+    wd, exits = watchdog
+    monkeypatch.setattr(vlm_openvino, "_HANG_GRACE_S", 0.2)
+    StuckPipeline.release = threading.Event()
+    client = VisionClient(VisionConfig(provider="openvino", model=_local_model(tmp_path)))
+    client.local.pipeline_factory = StuckPipeline
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(client.describe([_jpeg()]), timeout=0.3)
+        assert client.ready and exits == []  # a slow caption is not a hang yet
+        await asyncio.sleep(0.4)
+        assert not client.ready and client.local.state == "failed"
+        assert "did not return" in client.last_error and "stuck" in client.last_error
+        assert exits == [75] and wd.status()["lossModel"] == client.local.label
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="not ready"):  # not another full budget behind the thread
+            await asyncio.wait_for(client.describe([_jpeg()]), timeout=5)
+        assert time.monotonic() - started < 1.0
+        # The driver lets go after all: the next caption reloads instead of staying failed.
+        StuckPipeline.release.set()
+        await asyncio.sleep(0.2)
+        client.local.pipeline_factory = FakePipeline
+        result = await asyncio.wait_for(client.describe([_jpeg()]), timeout=5)
+        assert result.description and client.ready and client.last_error is None
+    finally:
+        StuckPipeline.release.set()
+        await client.close()
+
+
+async def test_stuck_caption_with_restarts_off_is_reported_without_exiting(
+    tmp_path: Path, fake_openvino, watchdog, advance_clock
+):
+    wd, exits = watchdog
+    wd.configure(tmp_path / "off", enabled=False)
+    StuckPipeline.release, StuckPipeline.started = threading.Event(), threading.Event()
+    cap = _captioner(tmp_path, StuckPipeline)
+    try:
+        await cap.prepare()
+        task = asyncio.create_task(cap.generate("sys", "user", [_jpeg()]))
+        await asyncio.to_thread(StuckPipeline.started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        queued = asyncio.create_task(cap.generate("sys", "user", [_jpeg()]))  # waits behind the stuck run
+        await asyncio.sleep(0)
+        await advance_clock(vlm_openvino._HANG_GRACE_S + 1)
+        assert cap.state == "failed" and "stuck" in cap.last_error
+        with pytest.raises(RuntimeError, match="not ready"):  # fails now, not at its own budget
+            await queued
+        assert exits == [] and wd.status()["lossDetectedAt"] is not None  # reported, not restarted
+    finally:
+        StuckPipeline.release.set()
+        StuckPipeline.started = None
         cap.close()
 
 

@@ -8,8 +8,14 @@ import time
 from collections.abc import Callable, Sequence
 
 import numpy as np
+from keystone_perception.reflection import _is_reflection, _reflection_indices  # noqa: F401 - re-exported
 
-from .aiport_detector import Detection, _iou_norm, box_norm_to_1000, center_crop_box
+from .aiport_detector import (
+    Detection,
+    _iou_norm,
+    box_norm_to_1000,
+    center_crop_box,
+)
 from .aiport_motion import Box
 from .aiport_package import pad_box_norm
 from .config import AiPortConfig
@@ -67,7 +73,6 @@ _SPOTTER_PAD_SCALE = 1.5
 # Cap below SmartDetectTracker.instant_confirm_conf (0.80) so CLIP-only finds always need 2 frames.
 _SPOTTER_CONF_FLOOR = 0.58
 _SPOTTER_CONF_CEIL = 0.75
-
 
 def _square_context_crop(
     box: Box, img_size: tuple[int, int], *, pad_scale: float = _SPOTTER_PAD_SCALE, min_px: int = _SPOTTER_MIN_CROP_PX,
@@ -190,6 +195,7 @@ class ClipAnimalSpotter:
         self._pending: asyncio.Task[list[Detection] | None] | None = None
         self._retry_after = 0.0
         self.checked = self.matched = self.rejected = self.skipped = 0
+        self.reflections = 0
 
     @property
     def enabled(self) -> bool:
@@ -208,6 +214,7 @@ class ClipAnimalSpotter:
             "checked": self.checked,
             "matched": self.matched,
             "rejected": self.rejected,
+            "reflections": self.reflections,
             "skipped": self.skipped,
         }
 
@@ -273,6 +280,16 @@ class ClipAnimalSpotter:
                     max(_SPOTTER_CONF_FLOOR, _SPOTTER_CONF_FLOOR + (margin - _SPOTTER_MIN_MARGIN) * 3.0),
                 )
                 candidates.append((conf, idx, box))
+            # Only decode the frames again for likely animals. Check the original motion
+            # boxes before deduplication so glare cannot displace a nearby real animal.
+            if candidates and ref_image and ref_vecs is not None:
+                glare = await asyncio.to_thread(
+                    _reflection_indices, image, ref_image, [box for _, _, box in candidates],
+                )
+                self.rejected += len(glare)
+                self.reflections += len(glare)
+                candidates = [item for i, item in enumerate(candidates) if i not in glare]
+
             # Two nearby blobs on one animal can share overlapping padded CLIP crops; keep only
             # the strongest detection per overlapping context crop so one animal gets one track.
             candidates.sort(key=lambda item: item[0], reverse=True)

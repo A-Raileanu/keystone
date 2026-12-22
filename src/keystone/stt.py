@@ -1,6 +1,6 @@
 """Speech-to-text for UniFi Protect's native ``speechToText`` AI task (featureFlag ``supportTts``).
 
-Two backends, selected by ``stt.backend``:
+Backends, selected by ``stt.backend``:
 
 * ``onnx`` (default): OpenAI Whisper (MIT) run locally with the onnxruntime + numpy + tokenizers
   dependencies Keystone already has. Encoder / merged-decoder ONNX exports come from the
@@ -8,6 +8,7 @@ Two backends, selected by ``stt.backend``:
   SHA-256 on download. Log-mel features, timestamp-constrained greedy decoding, language
   detection, and no-speech gating are implemented here in numpy (no torch / transformers).
   Prefer fp16 or fp32 encoder graphs for OpenVINO GPU. The merged decoder runs on CPU.
+* ``openvino``: local Whisper via OpenVINO GenAI on an Intel GPU, with Silero speech detection.
 * ``openai``: any OpenAI-compatible ``POST /v1/audio/transcriptions`` server (OpenAI,
   speaches / faster-whisper-server, whisper.cpp server, LocalAI, ...) for users with a GPU box.
 
@@ -41,6 +42,7 @@ from typing import Any, Protocol
 
 import aiohttp
 import numpy as np
+from keystone_perception.vlm import CameraNotAllowedError
 
 from .config import AccelerationConfig, SttConfig
 from .ort_runtime import (
@@ -181,7 +183,7 @@ WHISPER_MODELS: dict[str, WhisperModelSpec] = {
 }
 DEFAULT_WHISPER_MODEL = "whisper-base"
 WHISPER_QUANTIZATIONS = {"int8": "_int8", "fp32": "", "fp16": "_fp16", "q4": "_q4"}
-STT_BACKENDS = ("onnx", "openai")
+STT_BACKENDS = ("onnx", "openai", "openvino")
 
 
 def normalize_stt_model(value: str) -> str:
@@ -622,7 +624,7 @@ class Transcriber(Protocol):
     name: str
 
     async def prepare(self) -> None: ...
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]: ...
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]: ...
     def status(self) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
@@ -846,7 +848,9 @@ class WhisperOnnxTranscriber:
         self.decoder_quantization = None
 
     # ---- inference -----------------------------------------------------------------------
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         if not self._ready:
             await self.prepare()
         started = time.monotonic()
@@ -1121,7 +1125,9 @@ class OpenAICompatibleTranscriber:
             await self._session.close()
         self._session = None
 
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         max_samples = int(max(1.0, float(self.config.max_audio_seconds)) * SAMPLE_RATE)
         audio = np.asarray(audio, dtype=np.float32)[:max_samples]
         if audio.size == 0:
@@ -1341,11 +1347,18 @@ def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
 
 
 def create_transcriber(
-    config: SttConfig, *, acceleration: AccelerationConfig | None = None
+    config: SttConfig,
+    *,
+    acceleration: AccelerationConfig | None = None,
+    vad_model_dir: str = "models/silero-vad",
 ) -> Transcriber:
     backend = (config.backend or "onnx").strip().lower()
     if backend == "onnx":
         return WhisperOnnxTranscriber(config, acceleration=acceleration)
     if backend == "openai":
         return OpenAICompatibleTranscriber(config)
+    if backend == "openvino":
+        from .stt_openvino import OpenVinoWhisperTranscriber
+
+        return OpenVinoWhisperTranscriber(config, acceleration, vad_model_dir=Path(vad_model_dir))
     raise ValueError(f"stt.backend must be one of {STT_BACKENDS} (got {config.backend!r})")

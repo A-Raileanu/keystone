@@ -9,13 +9,23 @@ import math
 import os
 import re
 import secrets
+import shlex
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
+from keystone_perception.config import (
+    DEFAULT_VISION_MODEL,
+    camera_allowed,
+    normalize_camera_id,
+)
+from keystone_perception.config import VisionConfig as PerceptionVisionConfig
+from yarl import URL
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
@@ -23,6 +33,21 @@ from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
 
 LOG = logging.getLogger(__name__)
+
+
+def _normalize_allowed_cameras(raw: Any, key: str) -> list[str]:
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, list):
+        raise ValueError(f"{key} must be a list or comma-separated string (got {raw!r})")
+    cameras_by_id: dict[str, str] = {}
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ValueError(f"{key} has invalid camera ID {value!r}")
+        camera_id = str(value).strip()
+        if camera_id:
+            cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
+    return list(cameras_by_id.values())
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -61,21 +86,22 @@ def is_ubiquiti_mac(mac: str) -> bool:
 
 
 def non_ubiquiti_mac_hint(
-    mac: str, *, configured_mac: str, config_key: str, target: str
+    mac: str, *, configured_mac: str, config_key: str, state_dir: Path, target: str
 ) -> str:
     """Return an actionable hint when Protect 7.4.118+ refuses a non-Ubiquiti MAC."""
     if is_ubiquiti_mac(mac):
         return ""
-    reset_cmd = f"keystone reset-adoption --target {target} --yes"
+    reset_cmd = f"keystone reset-adoption --state-dir {shlex.quote(str(state_dir))} --target {target} --yes"
+    docs_hint = " (see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)"
     if configured_mac:
         return (
             f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes ({config_key}={mac}); "
             f"update {config_key} to a Ubiquiti OUI MAC (or clear {config_key} and run '{reset_cmd}'), "
-            "then restart Keystone to re-adopt in Protect"
+            f"then restart Keystone to re-adopt in Protect{docs_hint}"
         )
     return (
         f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes (MAC={mac}); "
-        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect"
+        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect{docs_hint}"
     )
 
 
@@ -94,16 +120,10 @@ def normalize_mac(mac: str) -> str:
     return cleaned
 
 
-def normalize_camera_id(camera_id: str) -> str:
-    """Normalize a Protect camera ID for comparison."""
-    return camera_id.replace(":", "").replace("-", "").strip().upper()
-
-
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
 AIPORT_OBJECT_TYPES = ("person", "animal", "package", "vehicle", "licensePlate")
 DEFAULT_THUMBNAIL_PRIORITY = ("person", "animal", "package", "vehicle")
-DEFAULT_VISION_MODEL = "qwen3.5:9b"
 # Protect 7.3.74+ runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
 PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
@@ -147,70 +167,23 @@ class DeviceConfig:
 
 
 @dataclass
-class VisionConfig:
-    # "ollama", "openai", "openai-compatible", "anthropic", "openvino" (built-in local model), "disabled"
-    provider: str = "ollama"
-    base_url: str = "http://127.0.0.1:11434"
-    model: str = DEFAULT_VISION_MODEL  # openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder
-    api_key: str = ""
-    keep_alive: str = "30m"
-    timeout_seconds: float = 75.0
-    max_tokens: int = 220
-    reasoning_max_tokens: int = 2048  # Retry budget when reasoning uses up max_tokens (0 disables)
-    num_ctx: int = 4096
-    max_image_side: int = 960
-    max_frames: int = 3
-    frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
+class VisionConfig(PerceptionVisionConfig):
+    """``vision:`` settings: the shared caption settings plus Keystone's scheduling options."""
+
+    # Providers: those of keystone_perception plus "openvino" (built-in local model).
+    # openvino models: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder.
     max_concurrency: int = 1
     process_past_deadline: bool = True
-    custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
     cross_camera_relaxed_similarity: float = 0.35  # Cross-view / lighting-shift floor for VLM-verified context
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
-    extra_body: dict[str, Any] = field(default_factory=dict)
-    reasoning_first: bool = False
-    language: str = ""
-    multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
-    structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
     caption_object_types: list[str] = field(default_factory=list)
-    allowed_cameras: list[str] = field(default_factory=list)
     # provider openvino only: device ("" = acceleration.openvino_device), where models are kept
     # (default <state_dir>/models/vision) and whether a missing model is downloaded on first use.
     device: str = ""
     model_dir: str = ""
     auto_download: bool = True
-
-    def allows_camera(self, camera_id: str | None) -> bool:
-        if not self.allowed_cameras:
-            return True
-        normalized = normalize_camera_id(camera_id or "")
-        return bool(normalized) and any(
-            normalize_camera_id(allowed) == normalized for allowed in self.allowed_cameras
-        )
-
-    @property
-    def captions_enabled(self) -> bool:
-        return self.provider.lower() != "disabled" and bool(self.model)
-
-    @property
-    def localized_description_language(self) -> str:
-        """Return the configured language, or an empty string for default English behavior."""
-        language = (self.language or "").strip()
-        return "" if language.casefold() in {"english", "en"} else language
-
-    def resolved_api_key(self) -> str:
-        key = str(self.api_key)
-        if not key.startswith("${"):
-            return key
-        ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
-        if not ref:
-            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
-        name = ref.group(1)
-        value = os.environ.get(name, "")
-        if not value.strip():
-            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
-        return value
 
 
 @dataclass
@@ -226,6 +199,10 @@ class AccelerationConfig:
     # buffers bypass Intel NEO's 16 MiB device USM pool, preventing xe CCS page-fault
     # CAT errors on Intel Xe2/Xe3 GPUs. Ignored on CPU/NPU-only configs.
     openvino_gpu_large_allocations: bool = True
+    # Who runs ONNX models on an OpenVINO GPU: "onnxruntime" (onnxruntime-openvino's bundled
+    # OpenVINO), "openvino" (the openvino package, the one the OpenVINO caption model uses) or
+    # "auto" (openvino when vision.provider is openvino, so one GPU plugin drives the GPU).
+    openvino_onnx_backend: str = "auto"
     coreml_compute_units: str = "CPUAndNeuralEngine"
     coreml_model_format: str = "MLProgram"
     coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
@@ -245,10 +222,121 @@ class AccelerationConfig:
     enabled: bool = True
 
 
+MAX_CAMERA_FACE_SCAN_ROTATIONS = 4
+
+
+def normalize_face_scan_rotations(
+    raw: Any, *, field_name: str = "face_scan_rotations"
+) -> list[int]:
+    """Normalize clockwise face-scan rotation angles (degrees in -180..180, excluding 0)."""
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, int) and not isinstance(raw, bool) else raw
+    if not isinstance(items, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of integer degrees between -180 and 180")
+    normalized: list[int] = []
+    seen_mod: set[int] = set()
+    for value in items:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"{field_name} entries must be integers between -180 and 180 (got {value!r})"
+            )
+        if not -180 <= value <= 180:
+            raise ValueError(f"{field_name} angles must be between -180 and 180 (got {value})")
+        mod = value % 360
+        if mod == 0 or mod in seen_mod:
+            continue
+        seen_mod.add(mod)
+        normalized.append(180 if value == -180 else value)
+    if len(normalized) > MAX_CAMERA_FACE_SCAN_ROTATIONS:
+        raise ValueError(
+            f"{field_name} accepts at most {MAX_CAMERA_FACE_SCAN_ROTATIONS} angles "
+            f"(got {len(normalized)})"
+        )
+    return normalized
+
+
+CAMERA_CONFIDENCE_THRESHOLD_TYPES: tuple[str, ...] = ("person", "vehicle", "animal")
+
+
+def _parse_camera_float(
+    raw: Any, *, field_name: str, lo: float, hi: float
+) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})"
+        ) from exc
+    if not math.isfinite(val) or not lo <= val <= hi:
+        raise ValueError(f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})")
+    return val
+
+
+def _parse_camera_confidence_threshold(
+    raw: Any, *, field_name: str
+) -> float | dict[str, float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        if not raw:
+            raise ValueError(
+                f"{field_name} mapping must not be empty; valid keys: {CAMERA_CONFIDENCE_THRESHOLD_TYPES}"
+            )
+        parsed: dict[str, float] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"{field_name} keys must be one of {CAMERA_CONFIDENCE_THRESHOLD_TYPES} (got {key!r})"
+                )
+            norm = key.strip().lower()
+            if norm not in CAMERA_CONFIDENCE_THRESHOLD_TYPES:
+                raise ValueError(
+                    f"{field_name} keys must be one of {CAMERA_CONFIDENCE_THRESHOLD_TYPES} (got {key!r})"
+                )
+            if norm in parsed:
+                raise ValueError(f"{field_name} has duplicate key {norm!r}")
+            if value is None:
+                raise ValueError(
+                    f"{field_name}.{norm} must be between 0.05 and 0.99 (got None)"
+                )
+            val = _parse_camera_float(
+                value, field_name=f"{field_name}.{norm}", lo=0.05, hi=0.99
+            )
+            assert val is not None
+            parsed[norm] = val
+        return parsed
+    return _parse_camera_float(raw, field_name=field_name, lo=0.05, hi=0.99)
+
+
 @dataclass
 class CameraContextConfig:
     name: str = ""
     hint: str = ""
+    face_scan_rotations: list[int] = field(default_factory=list)
+    confidence_threshold: float | dict[str, float] | None = None
+    substream_discovery: bool | None = None
+
+
+def lookup_camera_config(
+    cameras: Mapping[str, CameraContextConfig],
+    camera_id: str,
+) -> CameraContextConfig | None:
+    """Look up a camera entry by exact key first, then normalized Protect ID or MAC."""
+    if not cameras or not camera_id:
+        return None
+    entry = cameras.get(camera_id)
+    if entry is not None:
+        return entry
+    norm = normalize_camera_id(camera_id)
+    for key, entry in cameras.items():
+        if normalize_camera_id(key) == norm:
+            return entry
+    return None
 
 
 @dataclass
@@ -306,6 +394,17 @@ class SearchConfig:
 
 
 @dataclass
+class AnimalReidConfig:
+    enabled: bool | None = None
+    review_days: int = 30
+    review_limit: int = 500
+    shadow: bool = False
+    min_similarity: float | None = None
+    min_margin: float | None = None
+    single_min_similarity: float | None = None
+
+
+@dataclass
 class FacesConfig:
     """Local face detection and recognition against a known-faces gallery."""
 
@@ -353,6 +452,10 @@ class EnhanceConfig:
     max_output_side: int = 512  # Long side of the JPEG stored in Protect's enhancedImages
     jpeg_quality: int = 92
     idle_unload_seconds: int = 300  # 0 keeps the model resident once loaded
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        return camera_allowed(self.allowed_cameras, camera_id)
 
 
 @dataclass
@@ -360,10 +463,10 @@ class SttConfig:
     """Native Protect Speech-to-Text (featureFlag supportTts / speechToText command)."""
 
     enabled: bool = False  # Off by default: avoids surprise model downloads and RAM use
-    backend: str = "onnx"  # "onnx" (local Whisper via onnxruntime) | "openai" (/v1/audio/transcriptions)
+    backend: str = "onnx"  # "onnx" | "openvino" (native GPU) | "openai" (/v1/audio/transcriptions)
     model: str = "whisper-base"  # onnx: whisper-tiny | whisper-base | whisper-small; openai: server model id
     quantization: str = "int8"  # onnx only: int8 (default, ~77 MB for base) | fp32
-    model_dir: str = ""  # Defaults to <state_dir>/models/<model>
+    model_dir: str = ""  # Defaults to <state_dir>/models/<model> for ONNX; required for OpenVINO
     auto_download: bool = True
     language: str = ""  # "" / "auto" = detect per 30 s window, or an ISO code such as "en"
     threads: int = 2
@@ -373,6 +476,10 @@ class SttConfig:
     max_audio_seconds: float = 120.0
     cuda_encoder: bool = False  # Requires fp32 and acceleration.provider: cuda
     window_seconds: float = 0.0  # openai only: JSON text with approximate window timestamps
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        return camera_allowed(self.allowed_cameras, camera_id)
 
 
 @dataclass
@@ -420,6 +527,8 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    external_origin: str = ""
+    external_origins: list[str] = field(default_factory=list)
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -596,6 +705,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     acceleration: AccelerationConfig = field(default_factory=AccelerationConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    animal_reid: AnimalReidConfig = field(default_factory=AnimalReidConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     stt: SttConfig = field(default_factory=SttConfig)
@@ -694,6 +804,12 @@ class Config:
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
+        if self.acceleration.openvino_onnx_backend == "auto":
+            # Two OpenVINO GPU plugins in one process can crash the caption model (see ort_runtime).
+            # Only the AI Key starts a caption client, so an AI-Port-only instance keeps ONNX Runtime.
+            captions = self.device.enabled and self.vision.provider == "openvino"
+            self.acceleration.openvino_onnx_backend = "openvino" if captions else "onnxruntime"
+        self.validate_cameras()
         self.validate_search()
         self.validate_resource_tuning()
         self.validate_stt()
@@ -718,8 +834,39 @@ class Config:
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
 
+    def validate_cameras(self) -> None:
+        """Normalize and validate per-camera settings under cameras.*."""
+        for key, entry in self.cameras.items():
+            entry.face_scan_rotations = normalize_face_scan_rotations(
+                entry.face_scan_rotations,
+                field_name=f"cameras.{key}.face_scan_rotations",
+            )
+            entry.confidence_threshold = _parse_camera_confidence_threshold(
+                entry.confidence_threshold,
+                field_name=f"cameras.{key}.confidence_threshold",
+            )
+            if isinstance(entry.substream_discovery, str) and entry.substream_discovery.strip().lower() in _BOOL_STRINGS:
+                entry.substream_discovery = _as_bool(entry.substream_discovery)
+            if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
+                raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
+
     def validate_web(self) -> None:
-        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        """Validate the public dashboard origins and normalize allowed clients."""
+        origin = self.web.external_origin
+        if origin != "" and not _is_exact_origin(origin, legacy=True):
+            raise ValueError("web.external_origin must be an exact HTTPS origin, e.g. https://dashboard.example")
+
+        origins = self.web.external_origins
+        if not isinstance(origins, list) or any(not isinstance(entry, str) for entry in origins):
+            raise ValueError("web.external_origins must be a list of exact origins")
+        for index, entry in enumerate(origins):
+            if not _is_exact_origin(entry):
+                raise ValueError(
+                    f"web.external_origins[{index}] must be an exact HTTP(S) origin, "
+                    "e.g. http://192.0.2.10:8088 or https://dashboard.example"
+                )
+        self.web.external_origins = list(dict.fromkeys(origins))
+
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
@@ -740,7 +887,9 @@ class Config:
         if stt.backend == "onnx":
             stt.model = normalize_stt_model(stt.model)
             stt.quantization = normalize_stt_quantization(stt.quantization)
-        elif stt.enabled and not stt.base_url:
+        elif stt.enabled and stt.backend == "openvino" and not stt.model_dir:
+            raise ValueError("stt.model_dir is required when stt.backend is 'openvino'")
+        elif stt.enabled and stt.backend == "openai" and not stt.base_url:
             raise ValueError("stt.base_url is required when stt.backend is 'openai'")
         stt.language = (stt.language or "").strip().lower()
         stt.threads = max(1, int(stt.threads))
@@ -755,6 +904,7 @@ class Config:
             raise ValueError(window_error) from exc
         if stt.window_seconds != 0 and not 1 <= stt.window_seconds <= 30:
             raise ValueError(window_error)
+        stt.allowed_cameras = _normalize_allowed_cameras(stt.allowed_cameras, "stt.allowed_cameras")
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
@@ -1081,6 +1231,7 @@ class Config:
         enh.idle_unload_seconds = int(enh.idle_unload_seconds or 0)
         if enh.idle_unload_seconds < 0:
             raise ValueError("enhance.idle_unload_seconds must be >= 0")
+        enh.allowed_cameras = _normalize_allowed_cameras(enh.allowed_cameras, "enhance.allowed_cameras")
 
     def validate_acceleration(self) -> None:
         """Normalize and validate acceleration.* (raises ValueError on invalid values)."""
@@ -1088,6 +1239,7 @@ class Config:
             COREML_COMPUTE_UNITS,
             COREML_MODEL_FORMATS,
             MIGRAPHX_PRECISIONS,
+            OPENVINO_ONNX_BACKENDS,
             normalize_accel_provider,
             normalize_ffmpeg_hwaccel,
             normalize_openvino_precision,
@@ -1103,6 +1255,13 @@ class Config:
         acc.cpu_models = [label.strip() for label in acc.cpu_models]
         acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
+        backend = str(acc.openvino_onnx_backend or "auto").strip().lower()
+        if backend not in OPENVINO_ONNX_BACKENDS:
+            raise ValueError(
+                f"acceleration.openvino_onnx_backend must be one of {OPENVINO_ONNX_BACKENDS} "
+                f"(got {acc.openvino_onnx_backend!r})"
+            )
+        acc.openvino_onnx_backend = backend
         acc.openvino_gpu_large_allocations = (
             _as_bool(acc.openvino_gpu_large_allocations)
             if isinstance(acc.openvino_gpu_large_allocations, str)
@@ -1205,7 +1364,7 @@ class Config:
 
     def validate_vision(self) -> None:
         """Normalize and validate vision.* request, token budget and cross-camera settings."""
-        from .vlm import (
+        from keystone_perception.vlm import (
             SUBJECT_TYPES,
             VISION_MULTIMODAL_CONTENT_ORDERS,
             VISION_STRUCTURED_OUTPUTS,
@@ -1246,21 +1405,9 @@ class Config:
             if kind not in normalized:
                 normalized.append(kind)
         self.vision.caption_object_types = normalized
-        allowed_cameras = self.vision.allowed_cameras
-        if isinstance(allowed_cameras, str):
-            allowed_cameras = allowed_cameras.split(",")
-        if not isinstance(allowed_cameras, list):
-            raise ValueError(
-                f"vision.allowed_cameras must be a list or comma-separated string (got {allowed_cameras!r})"
-            )
-        cameras_by_id: dict[str, str] = {}
-        for value in allowed_cameras:
-            if isinstance(value, bool) or not isinstance(value, (str, int)):
-                raise ValueError(f"vision.allowed_cameras has invalid camera ID {value!r}")
-            camera_id = str(value).strip()
-            if camera_id:
-                cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
-        self.vision.allowed_cameras = list(cameras_by_id.values())
+        self.vision.allowed_cameras = _normalize_allowed_cameras(
+            self.vision.allowed_cameras, "vision.allowed_cameras"
+        )
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         if self.vision.provider == "openvino" and self.vision.frame_layout == "separate":
             # One labelled strip keeps prefill short on a local model: Qwen3-VL spends a token per
@@ -1298,8 +1445,28 @@ class Config:
         self.vision.provider = self.vision.provider.strip().lower()
 
 
+_BOOL_STRINGS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
+
+
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_exact_origin(origin: str, *, legacy: bool = False) -> bool:
+    """Keep the original HTTPS-only rules for web.external_origin."""
+    try:
+        url = URL(origin)
+        if str(url.origin()) != origin or "*" in origin or any(c.isspace() for c in origin):
+            return False
+        if legacy:
+            return url.scheme == "https"
+        # Browsers parse hosts ending in a number as IPv4 and expand shorthand that yarl preserves.
+        host = url.raw_host or ""
+        if re.search(r"(?:^|\.)(?:[0-9]+|0x[0-9a-f]*)\.?$", host):
+            IPv4Address(host)
+        return url.scheme in ("http", "https")
+    except (TypeError, ValueError):
+        return False
 
 
 def _as_str_list(val: str) -> list[str]:
@@ -1314,7 +1481,7 @@ def _as_str_list(val: str) -> list[str]:
 
 
 def _search_env_bool(value: str) -> bool:
-    if value.strip().lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+    if value.strip().lower() not in _BOOL_STRINGS:
         raise ValueError("search translation environment settings must be boolean")
     return _as_bool(value)
 
@@ -1353,6 +1520,9 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
             parsed[key] = CameraContextConfig(
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
+                face_scan_rotations=entry.get("face_scan_rotations", []),
+                confidence_threshold=entry.get("confidence_threshold"),
+                substream_discovery=entry.get("substream_discovery"),
             )
     return parsed
 
@@ -1435,6 +1605,11 @@ _UNRAID_DROPDOWN_ENV = {"VISION_PROVIDER", "ACCEL_PROVIDER", "ACCEL_FFMPEG_HWACC
 
 
 def _format_override_value(attr: str, value: Any) -> str:
+    # An override can replace an unvalidated YAML list containing a full URL with credentials.
+    if attr == "external_origins" and (
+        not isinstance(value, list) or not all(_is_exact_origin(entry) for entry in value)
+    ):
+        return "***"
     if (
         attr in {"api_key", "password", "token", "postgres_admin_url", "webhook_url"}
         or (attr.endswith(("_api_key", "_password", "_token")) and attr != "sync_postgres_password")
@@ -1605,6 +1780,7 @@ def load_config(
         ("ACCEL_COREML_CACHE_DIR", cfg.acceleration, "coreml_cache_dir", str),
         ("ACCEL_MIGRAPHX_PRECISION", cfg.acceleration, "migraphx_precision", str),
         ("ACCEL_MIGRAPHX_CACHE_DIR", cfg.acceleration, "migraphx_cache_dir", str),
+        ("ACCEL_OPENVINO_ONNX_BACKEND", cfg.acceleration, "openvino_onnx_backend", str),
         (
             "ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS",
             cfg.acceleration,
@@ -1683,6 +1859,7 @@ def load_config(
         ("ENHANCE_MAX_OUTPUT_SIDE", cfg.enhance, "max_output_side", int),
         ("ENHANCE_JPEG_QUALITY", cfg.enhance, "jpeg_quality", int),
         ("ENHANCE_IDLE_UNLOAD_SECONDS", cfg.enhance, "idle_unload_seconds", int),
+        ("ENHANCE_ALLOWED_CAMERAS", cfg.enhance, "allowed_cameras", str),
         ("STT_ENABLED", cfg.stt, "enabled", _as_bool),
         ("STT_BACKEND", cfg.stt, "backend", str),
         ("STT_MODEL", cfg.stt, "model", str),
@@ -1697,6 +1874,7 @@ def load_config(
         ("STT_TIMEOUT", cfg.stt, "timeout_seconds", float),
         ("STT_MAX_AUDIO_SECONDS", cfg.stt, "max_audio_seconds", float),
         ("STT_WINDOW_SECONDS", cfg.stt, "window_seconds", float),
+        ("STT_ALLOWED_CAMERAS", cfg.stt, "allowed_cameras", str),
         ("LPR_ENABLED", cfg.lpr, "enabled", _as_bool),
         ("LPR_NATIVE_PROTECT", cfg.lpr, "native_protect", _as_bool),
         ("LPR_DETECTOR", cfg.lpr, "detector", str),
@@ -1728,6 +1906,8 @@ def load_config(
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
+        ("WEB_EXTERNAL_ORIGINS", cfg.web, "external_origins", _as_str_list),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.

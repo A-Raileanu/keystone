@@ -80,6 +80,10 @@ _AAC_FRAME_SAMPLES = 1024
 _FLV_AVC_CODEC_TAG = 7
 _STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
+_H264_REQUIRED_MESSAGE = (
+    "AI Port live view and recording require H.264 (AVC). "
+    "Set the camera's main stream encoding to H.264"
+)
 # The relay maps video first, so the optional audio output is 0:1.
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
     r"^Error initializing output stream 0:1\b"
@@ -574,6 +578,9 @@ DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
 _VIDEO_STALL_TIMEOUT_SECONDS = 20.0  # Matches the stdout read timeout, which audio alone keeps from firing
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
+# Header failures after which a healthy video-only stream stops retrying audio on its own (#408).
+# Each retry restarts the stream, so a camera with no usable audio falls back to retrying on reconnect.
+_LIVE_AUDIO_RETRY_LIMIT = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -1004,6 +1011,7 @@ class FlvStreamRelay:
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
+        local_only: bool = False,
         vaapi_transcode: VaapiTranscode | None = None,
         max_consecutive_failures: int = 0,
         on_unavailable: Callable[[], None] | None = None,
@@ -1037,6 +1045,7 @@ class FlvStreamRelay:
         )
         self._clock_offset_ms = clock_offset_ms or (lambda: 0)
         self._local_consumers_wanted = local_consumers_wanted or (lambda: False)
+        self.local_only = bool(local_only)
         self._local_subscribers: set[LocalFlvSubscription] = set()
         self._avc_sequence: bytes | None = None
         self._aac_sequence: bytes | None = None
@@ -1055,6 +1064,7 @@ class FlvStreamRelay:
         self._clock_backoff = 1.0
         self._clock_startup_failed = False
         self.avc_incompatible = False
+        self._avc_protect_error: str | None = None
         self.unavailable = False
 
         self._sinks: dict[str, _FlvChannelSink] = {}
@@ -1095,6 +1105,20 @@ class FlvStreamRelay:
         return list(self._sinks.keys())
 
     @property
+    def _requires_protect_avc(self) -> bool:
+        return not self.local_only or bool(self._sinks)
+
+    @property
+    def protect_avc_incompatible(self) -> bool:
+        return self.avc_incompatible and self._requires_protect_avc
+
+    @property
+    def protect_avc_error(self) -> str | None:
+        if not self.protect_avc_incompatible:
+            return None
+        return self._avc_protect_error or self.last_error
+
+    @property
     def audio_active(self) -> bool:
         return bool(self._use_audio)
 
@@ -1115,6 +1139,16 @@ class FlvStreamRelay:
         with contextlib.suppress(ProcessLookupError):
             proc.terminate()
             self._audio_upgrade_pending = True
+
+    def _live_audio_retry_due(self, now_mono: float) -> bool:
+        """A healthy video-only stream never reconnects, so it has to retry audio itself (#408)."""
+        return (
+            self.include_audio
+            and not self._use_audio
+            and 0 < self._audio_header_failures <= _LIVE_AUDIO_RETRY_LIMIT
+            and now_mono >= self._next_audio_retry_mono
+            and (self._audio_wanted is None or bool(self._sinks) or self._audio_wanted())
+        )
 
     @property
     def has_local_consumers(self) -> bool:
@@ -1220,6 +1254,23 @@ class FlvStreamRelay:
         finally:
             self._probe_waiters -= 1
 
+    @property
+    def stream_established(self) -> bool:
+        return self._stream_established
+
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    async def wait_until_established(self) -> bool:
+        """Wait passively until the current stream session delivers an AVC sequence header and keyframe."""
+        while not self._stopped and not self.avc_incompatible and not self.unavailable:
+            if self._stream_established:
+                return True
+            self._media_changed.clear()
+            await self._media_changed.wait()
+        return False
+
     async def wait_until_ready(
         self, *, timeout: float = 15.0, max_failures: int = 2
     ) -> bool:
@@ -1273,6 +1324,9 @@ class FlvStreamRelay:
         )
         self._sinks[channel] = sink
         self._refresh_primary_attrs()
+        if self.avc_incompatible and self._avc_protect_error and self.last_error != self._avc_protect_error:
+            self.last_error = self._avc_protect_error
+            LOG.warning("FLV relay for %s unavailable (%s)", self.device_id, self.last_error)
         self.refresh_audio()
         if not self._audio_upgrade_pending and self._task is not None and not self._task.done():
             self._maybe_start_sink_connect(sink)
@@ -1601,17 +1655,35 @@ class FlvStreamRelay:
                 if self._last_stderr:
                     detail = f"{detail} (ffmpeg: {self._last_stderr})"
                 self.last_error = redact_stream_urls(detail, stream_url=self.rtsp_url)
-                if self.transcoding and not self._transcode_verified:
+                vaapi_failed = self.transcoding and not self._transcode_verified
+                if vaapi_failed:
                     # The VA-API encode has never worked here; give up as for a plain H.265
                     # rejection so analysis falls back to direct RTSP.
                     self.avc_incompatible = True
-                    self.last_error = (
-                        "Re-encoding the camera stream to H.264 with VA-API failed, and AI Port "
-                        "live view and recording require H.264 (AVC). Set the camera's main stream "
-                        f"encoding to H.264 ({self.last_error})"
-                    )
                 if self.avc_incompatible:
-                    LOG.warning("FLV relay for %s unavailable (%s)", self.device_id, self.last_error)
+                    if vaapi_failed:
+                        protect_error = (
+                            f"Re-encoding the camera stream to H.264 with VA-API failed, and "
+                            f"{_H264_REQUIRED_MESSAGE} ({self.last_error})"
+                        )
+                        local_error = (
+                            "Falling back to direct RTSP for local consumers "
+                            f"(Re-encoding the camera stream to H.264 with VA-API failed ({self.last_error}))"
+                        )
+                    else:
+                        suffix = f" (ffmpeg: {self._last_stderr})" if self._last_stderr else ""
+                        protect_error = redact_stream_urls(
+                            f"RuntimeError: {_H264_REQUIRED_MESSAGE}{suffix}",
+                            stream_url=self.rtsp_url,
+                        )
+                        local_error = f"Falling back to direct RTSP for local consumers ({self.last_error})"
+                    self._avc_protect_error = protect_error
+                    if self._requires_protect_avc:
+                        self.last_error = protect_error
+                        LOG.warning("FLV relay for %s unavailable (%s)", self.device_id, self.last_error)
+                    else:
+                        self.last_error = local_error
+                        LOG.info("FLV relay for %s unavailable. %s", self.device_id, self.last_error)
                     self.unavailable = True
                     break
                 self._consecutive_failures += 1
@@ -1662,6 +1734,7 @@ class FlvStreamRelay:
                     )
             finally:
                 self.running = False
+                self._stream_established = False
                 self._stream_has_audio = False
                 audio_upgraded = self._audio_upgrade_pending
                 self._audio_upgrade_pending = False
@@ -1749,7 +1822,8 @@ class FlvStreamRelay:
             build_flv_tag(_FLV_VIDEO, cached_avc_seq, bootstrap_ts),
         ]
         if cached_aac_seq is not None:
-            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window.
+            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window,
+            # but never after the audio that follows it: Protect drops connections whose audio goes backward (#426).
             default_audio_dts = max(0, bootstrap_ts) * _FLV_AUDIO_TICKS_PER_MS
             candidate_dts = next(
                 (_EXTENDED_TRAILER.unpack_from(wire, len(wire) - _EXTENDED_TRAILER.size)[2]
@@ -1759,7 +1833,7 @@ class FlvStreamRelay:
             bootstrap_audio_dts = (
                 candidate_dts
                 if candidate_dts is not None
-                and abs(candidate_dts - default_audio_dts) <= 500 * _FLV_AUDIO_TICKS_PER_MS
+                and candidate_dts - default_audio_dts <= 500 * _FLV_AUDIO_TICKS_PER_MS
                 else default_audio_dts
             )
             chunks.append(build_flv_tag(
@@ -1951,10 +2025,7 @@ class FlvStreamRelay:
                         )
                         raise _TranscodeSwitch from exc
                     self.avc_incompatible = True
-                    raise RuntimeError(
-                        "AI Port live view and recording require H.264 (AVC). "
-                        "Set the camera's main stream encoding to H.264"
-                    ) from exc
+                    raise RuntimeError("FFmpeg rejected the camera codec for AVC FLV") from exc
                 if self._stream_has_audio and _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr):
                     raise _AudioHeaderError(
                         "FFmpeg could not initialize audio before writing the FLV header"
@@ -2065,6 +2136,16 @@ class FlvStreamRelay:
                     and data[1] == 0x01
                     and protect_data is not None
                 )
+                # Swap in audio at a GOP boundary once Protect has the video-only stream.
+                if is_keyframe and self._stream_established and self._live_audio_retry_due(now_mono):
+                    LOG.info(
+                        "FLV relay retrying audio for %s (%s) on its video-only stream",
+                        self.device_id,
+                        self.stream_name or ",".join(self._sinks),
+                    )
+                    self._use_audio = True
+                    self._audio_upgrade_pending = True
+                    break
                 if is_keyframe and sequence_dims is not None:
                     # Protect initializes live view from the sequence header sent at connect and
                     # ignores later in-band SPS changes. Sources that ramp resolution at startup

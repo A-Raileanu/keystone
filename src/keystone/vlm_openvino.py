@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,9 @@ _WARMUP_SIZE = (1540, 288)  # Keystone's 3-frame strip, so the first caption doe
 Downloader = Callable[[str, Path, str, Callable[[int], None]], None]
 _MAX_TAGS = 12  # small models can repeat tags until max_tokens cuts the JSON off
 _MAX_ITEMS = 6
+#: How long a cancelled caption may hold the model's thread before it counts as stuck in the driver.
+#: The streamer stops a healthy run at its next token; prefill (no tokens) takes well under this.
+_HANG_GRACE_S = 120.0
 _OUT_OF_MEMORY_RE = re.compile(r"out[ _]of[ _](?:\w+[ _])?memory|failed to allocate", re.IGNORECASE)
 
 
@@ -180,6 +184,36 @@ def _device_failure(exc: Exception) -> bool:
     return is_device_lost_error(message) or bool(_OUT_OF_MEMORY_RE.search(message))
 
 
+def _perf_summary(result: Any) -> str:
+    # Metrics are optional and individual getters can vary by OpenVINO GenAI version.
+    metrics = None
+    with suppress(Exception):
+        metrics = getattr(result, "perf_metrics", None)
+    if metrics is None:
+        return ""
+    fields = []
+    for key, getter, unit in (
+        ("generate", "get_generate_duration", "ms"),
+        ("vision", "get_vision_encoding_duration", "ms"),
+        ("embed", "get_prepare_embeddings_duration", "ms"),
+        ("ttft", "get_ttft", "ms"),
+        ("tpot", "get_tpot", "ms"),
+        ("throughput", "get_throughput", "tok/s"),
+    ):
+        with suppress(Exception):
+            value = getattr(metrics, getter)().mean
+            fields.append(f" {key}={value:.1f}{unit}")
+    input_tokens = output_tokens = None
+    with suppress(Exception):
+        input_tokens = int(metrics.get_num_input_tokens())
+    with suppress(Exception):
+        output_tokens = int(metrics.get_num_generated_tokens())
+    if input_tokens is not None or output_tokens is not None:
+        fields.append(f" tokens={input_tokens if input_tokens is not None else '?'}/"
+                      f"{output_tokens if output_tokens is not None else '?'}")
+    return "".join(fields)
+
+
 class _Cancelled(Exception):
     """The caller gave up; generation stopped early."""
 
@@ -226,6 +260,10 @@ class OpenVinoCaptioner:
         self._session: Any = None
         self._failed_devices: dict[str, str] = {}  # devices that failed real captions, skipped on reload
         self._failures_in_a_row = 0
+        self._running: threading.Event | None = None  # the cancel flag of the caption on the thread
+        self._stuck = False  # a cancelled run never returned: the one worker thread is gone
+        self._stuck_lock = threading.Lock()  # the run finishing and the hang check never both win
+        self._waiting: set[asyncio.Future[str]] = set()  # captions submitted to the thread, not yet done
         self._closing = threading.Event()
         self._publish_lock = threading.Lock()  # close() and a finishing load never both win
         self._prepare_lock = asyncio.Lock()
@@ -234,7 +272,7 @@ class OpenVinoCaptioner:
     # -- loading -------------------------------------------------------------------------------
     async def prepare(self) -> None:
         async with self._prepare_lock:
-            if self.state == "ready":
+            if self.state == "ready" or self._stuck:  # a reload would queue behind the stuck thread
                 return
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(self._executor, self._load_sync)
@@ -347,7 +385,7 @@ class OpenVinoCaptioner:
         Image.new("RGB", _WARMUP_SIZE, (40, 40, 40)).save(buf, format="JPEG")
         schema = {"type": "object", "properties": {"description": {"type": "string"}}, "required": ["description"]}
         tensors = self._tensors([buf.getvalue()])
-        self._run(session, "Return JSON.", "Describe this image.", tensors, schema, 32, self._closing)
+        self._run(session, "Return JSON.", "Describe this image.", tensors, schema, 32, self._closing, watch_hang=True)
 
     # -- generation ----------------------------------------------------------------------------
     async def generate(
@@ -363,11 +401,40 @@ class OpenVinoCaptioner:
         future = loop.run_in_executor(
             self._executor, self._generate_sync, system, user, images, schema, max_tokens, cancel
         )
+        self._waiting.add(future)
         try:
             return await future
         except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if self._stuck and not (task and task.cancelling()):  # _check_stuck dropped this queued caption
+                raise RuntimeError(f"Local vision model not ready: {self.last_error}") from None
             cancel.set()  # the streamer stops at the next token, freeing the GPU for whoever needs it
+            loop.call_later(_HANG_GRACE_S, self._check_stuck, cancel)
             raise
+        finally:
+            self._waiting.discard(future)
+
+    def _check_stuck(self, cancel: threading.Event) -> None:
+        """Runs on the event loop ``_HANG_GRACE_S`` after a cancel: is that run still on the thread?
+
+        A pipeline waiting on a GPU fence that never signals produces no token, so the streamer never
+        sees the cancel and every later caption would queue behind it until its own budget ran out.
+        """
+        with self._stuck_lock:
+            if self._running is not cancel or self._stuck or self._closing.is_set():
+                return
+            self._stuck = True
+        self.state = "failed"
+        self.last_error = (
+            f"Caption generation on {self.device} did not return {_HANG_GRACE_S:.0f} s after it was "
+            "cancelled: the OpenVINO pipeline is stuck (GPU driver hang?). Restart Keystone to recover."
+        )
+        LOG.error("Local vision model %s: %s", self.model, self.last_error)
+        for waiting in list(self._waiting):  # captions queued behind the stuck run fail now, not at their budget
+            waiting.cancel()
+        from .ort_runtime import GPU_WATCHDOG
+
+        GPU_WATCHDOG.report_hang(self.label, self.active_provider, self.last_error)
 
     def _generate_sync(
         self, system: str, user: str, images: list[bytes], schema: dict[str, Any] | None,
@@ -379,6 +446,7 @@ class OpenVinoCaptioner:
         if session is None:
             raise RuntimeError("Local vision model not loaded")
         tensors = self._tensors(images)
+        self._running = cancel
         try:
             text = self._run(session, system, user, tensors, schema, max_tokens, cancel)
         except _Cancelled:
@@ -391,6 +459,13 @@ class OpenVinoCaptioner:
                 self._failed_devices[str(self.device)] = f"{type(exc).__name__}: {exc}"[:400]
             self.state = "idle"  # reload on the next caption (GuardedSession reported any GPU loss)
             raise
+        finally:
+            with self._stuck_lock:
+                self._running = None
+                recovered, self._stuck = self._stuck, False
+            if recovered:  # the driver let go after all: reload on the next caption
+                LOG.warning("Local vision model %s: the stuck caption returned; reloading", self.model)
+                self.state = "idle"
         self._failures_in_a_row = 0
         return text
 
@@ -407,7 +482,7 @@ class OpenVinoCaptioner:
 
     def _run(
         self, session: Any, system: str, user: str, tensors: list[Any], schema: dict[str, Any] | None,
-        max_tokens: int, cancel: threading.Event,
+        max_tokens: int, cancel: threading.Event, *, watch_hang: bool = False,
     ) -> str:
         import openvino_genai as og
 
@@ -428,19 +503,33 @@ class OpenVinoCaptioner:
         def streamer(_text: str) -> Any:
             return (og.StreamingStatus.CANCEL if cancel.is_set() else og.StreamingStatus.RUNNING).value
 
+        # Warm-up uses the shared GPU hang watchdog; live captions use the cancellation grace timer.
+        run_kwargs = {} if watch_hang else {"hang_timeout_s": None}
+        started = time.monotonic()
         try:
-            result = session.run(system, user, tensors, config, streamer)
+            result = session.run(system, user, tensors, config, streamer, **run_kwargs)
         except Exception as exc:
             if not structured or cancel.is_set() or _device_failure(exc):
                 raise
             LOG.warning("Structured generation failed (%s); retrying without a schema", exc)
             config.structured_output_config = None
-            result = session.run(system, user, tensors, config, streamer)
+            result = session.run(system, user, tensors, config, streamer, **run_kwargs)
             self.structured = False  # only once the schema-less run worked: the grammar was the problem
+            structured = False
+        wall_ms = (time.monotonic() - started) * 1000
         if cancel.is_set():
             raise _Cancelled()
         texts = getattr(result, "texts", None)
-        return str(texts[0] if texts else result)
+        text = str(texts[0] if texts else result)
+        if LOG.isEnabledFor(logging.DEBUG):
+            from .ort_runtime import extract_openvino_device
+
+            LOG.debug(
+                "OpenVINO caption model=%s device=%s wall=%.1fms structured=%s chars=%d%s",
+                self.model, extract_openvino_device(session.provider), wall_ms, structured, len(text),
+                _perf_summary(result),
+            )
+        return text
 
     # -- lifecycle and status ------------------------------------------------------------------
     def begin_shutdown(self) -> None:

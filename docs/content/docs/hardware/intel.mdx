@@ -78,6 +78,14 @@ Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone'
 - Precision defaults to `openvino_precision: FP16` (GPU/NPU only).
 - VA-API defaults to `ffmpeg_device: /dev/dri/renderD128`.
 
+### One OpenVINO with the built-in caption model [#one-openvino]
+
+`onnxruntime-openvino` bundles its own copy of OpenVINO, with its own GPU plugin. The [built-in caption model](/docs/features/event-descriptions/#openvino) runs on the `openvino` package, so with `vision.provider: openvino` two OpenVINO GPU plugins can share one Intel GPU in the same process. When both run at the same time, the caption model can crash Keystone with a segmentation fault (exit code 139).
+
+With `vision.provider: openvino` on an AI Key instance (`device.enabled: true`), Keystone therefore compiles its ONNX models for the GPU with the `openvino` package as well (`acceleration.openvino_onnx_backend: auto`), so one GPU plugin serves every model and they still run in parallel. An AI-Port-only instance starts no caption model, so `auto` keeps ONNX Runtime's OpenVINO provider there. Set `openvino_onnx_backend: onnxruntime` to keep ONNX Runtime's OpenVINO provider, or `openvino` to use the `openvino` package without the caption model. If the `openvino` package can't compile a model, Keystone logs a warning and runs that model on the CPU, since ONNX Runtime's OpenVINO provider would load the second GPU plugin again.
+
+Both backends need `onnxruntime-openvino` installed: Keystone only picks an OpenVINO device when ONNX Runtime reports its OpenVINO provider, so without it every ONNX model runs on the CPU, also with `openvino_onnx_backend: openvino`.
+
 ## GPU resets [#gpu-resets]
 
 ### Linux xe driver (Xe2/Xe3) [#xe-driver]
@@ -94,9 +102,8 @@ With `onnxruntime-openvino 1.24` / OpenVINO 2025.4, OpenVINO's `AUTO` plugin str
 
 ### Automatic recovery [#gpu-recovery]
 
-If a GPU reset still drops the OpenCL context (`CL_OUT_OF_RESOURCES`):
-
-1. After 3 device-lost errors within 2 minutes, Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh context.
+1. Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh GPU context. This happens after 3 device-lost errors within 2 minutes (for example `CL_OUT_OF_RESOURCES` after a GPU reset), or when any OpenVINO GPU model gets stuck in the driver (for example after an i915 `Fence expiration time out`).
+   Most models use a 2-minute limit per inference call. The built-in caption model (`vision.provider: openvino`) uses the same 2-minute limit during warm-up and gets 2 minutes after its caption time limit for live captions. Native OpenVINO speech recognition with `stt.timeout_seconds` above 60 gets its configured time limit plus 1 minute. Once a hang is detected, the dashboard reports the model as failing.
 2. If that happens 3 times within 30 minutes, Keystone starts on CPU instead to prevent a restart loop, and the dashboard flags the GPU as suspended.
 
 A manual restart clears that history and retries the GPU:

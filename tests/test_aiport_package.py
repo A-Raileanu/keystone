@@ -112,7 +112,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 
@@ -916,6 +918,7 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
         detector = audio_vad = audio_classifier = package_detector = None
         _protect_camera_names: dict[str, str] = {}
         _protect_camera_display_names: dict[str, str] = {}
+        _protect_camera_ids_by_mac: dict[str, str] = {}
 
         def __init__(self, config: Config, **kwargs: Any) -> None:
             captured.append(kwargs.get("embedder"))
@@ -939,6 +942,7 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
     class _NoopService:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self.recent_events: list[Any] = []
+            self.animal_reid = None
 
         async def start(self) -> None:
             return None

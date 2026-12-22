@@ -152,6 +152,7 @@ class _FakePort:
         self.detector = self.audio_vad = self.audio_classifier = self.package_detector = object()
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
+        self._protect_camera_ids_by_mac: dict[str, str] = {}
 
     hostname = property(lambda self: self.identity.hostname)
     advertise_ip = property(lambda self: self.identity.advertise_ip)

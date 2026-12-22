@@ -100,10 +100,11 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
 
 
 class CommandError(Exception):
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(self, code: int, message: str, *, log_level: int = logging.WARNING) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.log_level = log_level
 
 
 async def join_cancelled_task(task: asyncio.Task[Any]) -> None:
@@ -329,6 +330,16 @@ class ControlService:
         if type(value) is int and "faceRecognition" in self.protect_ai_settings:
             return value
         return None
+
+    def allows_animal_summary(self, camera: str | None) -> bool:
+        """None asks whether any eligible camera has explicitly requested summaries."""
+        if not self.connected or self.protect_ai_settings.get("ram") is not True:
+            return False
+        return any(
+            enabled and bool(key) and (camera is None or key == camera)
+            and self.config.vision.allows_camera(key)
+            for key, enabled in self._post_vlm_by_camera.items()
+        )
 
     def get_info(self) -> dict[str, Any]:
         vision_on = self.config.vision.captions_enabled
@@ -820,6 +831,7 @@ class ControlService:
                             self.store.mac,
                             configured_mac=self.config.device.mac,
                             config_key="device.mac",
+                            state_dir=self.config.state_dir,
                             target="aikey",
                         )
                     raise ConnectionError(f"Control WSS closed (close_code={ws.close_code}){hint}")
@@ -857,7 +869,7 @@ class ControlService:
                 reply = make_response(req_id, result, error=None, error_code=0)
                 reset_committed = action == "factoryReset"
             except CommandError as exc:
-                LOG.warning("Command %s rejected (%d): %s", action, exc.code, exc.message)
+                LOG.log(exc.log_level, "Command %s rejected (%d): %s", action, exc.code, exc.message)
                 reply = make_response(req_id, {}, error=exc.message, error_code=exc.code)
             except Exception as exc:
                 LOG.exception("Command %s failed: %s", action, exc)
