@@ -29,7 +29,8 @@ _STALLED_DELIVERIES = 3
 _STATS_SQL = """\
 SELECT (SELECT count(*) FROM pg_stat_activity
         WHERE datname = 'unifi-protect' AND usename = 'unifi-protect'),
-       tup_inserted + tup_updated, COALESCE(stats_reset::text, ''), pg_postmaster_start_time()
+       tup_inserted + tup_updated, COALESCE(stats_reset::text, ''),
+       EXTRACT(EPOCH FROM pg_postmaster_start_time())
 FROM pg_stat_database
 WHERE datname = 'unifi-protect';
 """
@@ -59,6 +60,7 @@ class SearchDbMonitor:
         self._control_since: float | None = None
         self._session_seen = False
         self._last_session: float | None = None
+        self._connect_grace_until: float | None = None
         self._last_write: float | None = None
         self._last_delivery: float | None = None
         self._outstanding: list[float] = []
@@ -146,7 +148,20 @@ class SearchDbMonitor:
         control_since = control.connected_since
         if control_since != self._control_since:
             self._control_since = control_since
+            # Require fresh evidence while keeping this server's last observation for status.
             self._session_seen = False
+            self._connect_grace_until = (
+                None if control_since is None else control_since + _CONNECT_GRACE_SECONDS
+            )
+        if previous is not None and stats.epoch[1] != previous.epoch[1]:
+            # A new postmaster means every session on the old server is gone, so
+            # latched session evidence no longer proves Protect can save results.
+            # A statistics reset alone (same start time) keeps the evidence.
+            self._session_seen = False
+            self._last_session = None
+            self._connect_grace_until = max(
+                self._connect_grace_until or 0, now + _CONNECT_GRACE_SECONDS
+            )
 
         new_write = False
         if previous is None or stats.epoch != previous.epoch or stats.writes < previous.writes:
@@ -166,7 +181,7 @@ class SearchDbMonitor:
         if control_since is None:
             self._set_state("waiting", "Waiting for the Protect control connection.")
         elif not self._session_seen:
-            if now - control_since < _CONNECT_GRACE_SECONDS:
+            if self._connect_grace_until is not None and now < self._connect_grace_until:
                 self._set_state("waiting", "Waiting for Protect to connect to the search database.")
             else:
                 self._set_state("unreachable", self._unreachable_message(control.postgres_password_sync_pending))
@@ -183,10 +198,10 @@ class SearchDbMonitor:
     def _unreachable_message(password_pending: bool) -> str:
         password = "PostgreSQL password sync is pending after a failed sync. " if password_pending else ""
         return (
-            f"{password}Protect hasn't connected to Keystone's search database on TCP 5432 since "
-            "the AI Key connected, so Find Anything can't return results. Check firewall rules, "
+            f"{password}Keystone hasn't observed a new Protect session on the search database "
+            "(TCP 5432) since the last control connection or PostgreSQL restart. "
+            "Find Anything results may be unavailable. Check firewall rules, "
             "UniFi intrusion prevention (signature 2010939), and whether Protect's source address "
             "is allowed in controller.trusted_peers or pg_hba.conf when the console routes "
-            "Keystone's VLAN. Fix it, then restart Keystone, because Protect stops retrying "
-            "a few minutes after the AI Key connects."
+            "Keystone's VLAN. After fixing the issue, restart Keystone so Protect reconnects."
         )
