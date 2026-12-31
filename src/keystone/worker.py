@@ -411,6 +411,9 @@ _PRIORITY_ORDER = {
 ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
 _PROTECT_CAPTION_BUDGET_S = 120.0
 _LOCAL_CAPTION_BUDGET_S = 600.0
+_NOTIFICATION_TIMEOUT_S = 30.0
+_NOTIFICATION_MAX_COUNT = 32
+_NOTIFICATION_MAX_BYTES = 8 * 1024 * 1024
 _LATE_CALLBACK_GRACE_S = 15.0
 _ENHANCE_BUDGET_SECONDS = 90.0
 _STT_BUDGET_SECONDS = 120.0
@@ -489,6 +492,27 @@ def append_activity(
 _EVENT_CAPTIONS = frozenset({"recognizeKeyFrames", "describeImage"})
 #: Worker operations that produce a vision caption (the dashboard's "Vision captions").
 _CAPTION_OPERATIONS = _EVENT_CAPTIONS | {"on_demand"}
+_Notification = partial[Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Delivery:
+    operation: str
+    arguments: bytes
+    thumbnail_jpeg: bytes | None
+    video_camera: bytes | None
+
+    @property
+    def size(self) -> int:
+        return len(self.arguments) + len(self.thumbnail_jpeg or b"") + len(self.video_camera or b"")
+
+    async def send(self, notifier: EventNotifier) -> None:
+        arguments = json.loads(self.arguments)
+        if self.video_camera is None:
+            await notifier.notify_transcript(**arguments)
+        else:
+            camera_id = self.video_camera.decode(errors="surrogatepass")
+            await notifier.notify(**arguments, camera_id=camera_id, thumbnail_jpeg=self.thumbnail_jpeg)
 
 
 def _job_category(operation: str) -> str:
@@ -1685,6 +1709,14 @@ class WorkerService:
         self.retro_images_skipped = 0
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
+        self._delivery_tasks: list[asyncio.Task[None]] = []
+        self._delivery_queue: asyncio.Queue[_Delivery] = asyncio.Queue(maxsize=_NOTIFICATION_MAX_COUNT)
+        # Only the first video per camera is runnable. Speech never waits on a camera.
+        self._waiting_videos: dict[bytes, deque[_Delivery]] = {}
+        # Both limits include waiting, runnable and in-flight deliveries.
+        self._delivery_count = 0
+        self._delivery_bytes = 0
+        self.notifications_dropped = 0
         self._session: aiohttp.ClientSession | None = None
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
@@ -3129,6 +3161,7 @@ class WorkerService:
             "active": self.active,
             "completed": self.completed,
             "failed": self.failed,
+            "notificationsDropped": self.notifications_dropped,
             "captionConsecutiveFailed": self.caption_consecutive_failed,
             "captionLastError": self.caption_last_error,
             "captionLastErrorAt": self.caption_last_error_at,
@@ -3179,6 +3212,10 @@ class WorkerService:
         )
         if self.lpr_reader is not None:
             self.lpr_reader.start()
+        for idx in range(2):
+            self._delivery_tasks.append(
+                asyncio.create_task(self._delivery_loop(), name=f"keystone-delivery-{idx}")
+            )
         worker_count = max(2, self.config.vision.max_concurrency + 1)
         for idx in range(worker_count):
             self._tasks.append(
@@ -3186,11 +3223,15 @@ class WorkerService:
             )
 
     async def stop(self) -> None:
-        for task in self._tasks:
+        tasks = [*self._tasks, *self._delivery_tasks]
+        for task in tasks:
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._delivery_tasks.clear()
+        while not self._delivery_queue.empty():
+            self._finish_delivery(self._delivery_queue.get_nowait())
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -3407,6 +3448,71 @@ class WorkerService:
             self._work_ready.clear()
             await self._work_ready.wait()
 
+    def _enqueue_notification(self, operation: str, notify: _Notification) -> bool:
+        """Transfer the live job's drain obligation only if the whole notification fits."""
+        if not self.notifier.enabled:
+            return False
+        if operation == "speechToText" and (
+            not self.notifier.transcript_enabled or not notify.keywords["transcript"]
+        ):
+            return False
+
+        arguments = notify.keywords.copy()
+        jpeg = arguments.pop("thumbnail_jpeg", None)
+        if jpeg is not None and not self.notifier.wants_thumbnail:
+            jpeg = None
+        available = _NOTIFICATION_MAX_BYTES - self._delivery_bytes
+        if self._delivery_count >= _NOTIFICATION_MAX_COUNT or len(jpeg or b"") >= available:
+            self.notifications_dropped += 1
+            return False
+        camera = None
+        if operation != "speechToText":
+            camera = arguments.pop("camera_id").encode(errors="surrogatepass")
+        data = json.dumps(arguments, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8", errors="backslashreplace"
+        )
+        delivery = _Delivery(operation, data, jpeg, camera)
+        if delivery.size > available:
+            self.notifications_dropped += 1
+            return False
+
+        if camera is not None and camera in self._waiting_videos:
+            self._waiting_videos[camera].append(delivery)
+        else:
+            if camera is not None:
+                self._waiting_videos[camera] = deque()
+            self._delivery_queue.put_nowait(delivery)
+        self._delivery_count += 1
+        self._delivery_bytes += delivery.size
+        return True
+
+    def _finish_delivery(self, delivery: _Delivery) -> None:
+        # Promote before task_done so join and the shutdown drain include every successor.
+        if (camera := delivery.video_camera) is not None:
+            waiting = self._waiting_videos.pop(camera)
+            if waiting:
+                successor = waiting.popleft()
+                # Keep the key owned by a delivery still charged to the byte limit.
+                assert successor.video_camera is not None
+                self._waiting_videos[successor.video_camera] = waiting
+                self._delivery_queue.put_nowait(successor)
+        self._delivery_count -= 1
+        self._delivery_bytes -= delivery.size
+        self._delivery_queue.task_done()
+        self._queue.task_done()
+
+    async def _delivery_loop(self) -> None:
+        while True:
+            delivery = await self._delivery_queue.get()
+            try:
+                async with asyncio.timeout(_NOTIFICATION_TIMEOUT_S):
+                    await delivery.send(self.notifier)
+            except Exception as exc:
+                LOG.warning("Notification for %s failed: %s", delivery.operation, type(exc).__name__)
+            finally:
+                self._finish_delivery(delivery)
+                del delivery
+
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
@@ -3424,6 +3530,7 @@ class WorkerService:
             else:
                 self.live_active += 1
             ok = False
+            delivery_queued = False
             try:
                 if is_retro:
                     grace = 0.0
@@ -3452,7 +3559,7 @@ class WorkerService:
                     self._record_job_failure(job.operation, cam_id, "expired before it could run")
                     continue
                 async with asyncio.timeout(remaining):
-                    await self._execute(job)
+                    notify = await self._execute(job)
                 if not job.camera_skipped:
                     self.completed += 1
                     if not job.caption_skipped:
@@ -3477,6 +3584,15 @@ class WorkerService:
                     evt_id,
                     error,
                 )
+            else:
+                # Admission happens after the processing deadline and success accounting.
+                if notify is not None:
+                    try:
+                        delivery_queued = self._enqueue_notification(job.operation, notify)
+                    except Exception as exc:
+                        LOG.warning("Notification for %s failed: %s", job.operation, type(exc).__name__)
+                    finally:
+                        del notify
             finally:
                 if is_caption:
                     self._active_captions -= 1
@@ -3503,9 +3619,11 @@ class WorkerService:
                         self._work_ready.set()
                 else:
                     self.live_active -= 1
-                    self._queue.task_done()
+                    if not delivery_queued:
+                        self._queue.task_done()
                 # Finish this worker's one optional write outside the Protect callback deadline.
                 await self._await_frame_write(job)
+                del job
 
     async def _fetch_bytes(self, url: str) -> bytes:
         data, headers = await self._fetch_media(url)
@@ -4031,11 +4149,11 @@ class WorkerService:
             thumb_jpeg=jpeg,
         )
 
-    async def _execute(self, job: _QueuedJob) -> None:
+    async def _execute(self, job: _QueuedJob) -> _Notification | None:
         if job.operation == "enhanceImage":
             await self._run_enhance_image(job)
         elif job.operation == "recognizeKeyFrames":
-            await self._run_recognize_keyframes(job)
+            return await self._run_recognize_keyframes(job)
         elif job.operation == "describeImage":
             await self._run_describe_image(job)
         elif job.operation == "indexImages":
@@ -4047,7 +4165,7 @@ class WorkerService:
         elif job.operation == "reverify":
             await self._run_reverify(job)
         elif job.operation == "speechToText":
-            await self._run_speech_to_text(job)
+            return await self._run_speech_to_text(job)
 
     async def _run_segment(self, job: _QueuedJob) -> None:
         body = job.payload
@@ -4085,7 +4203,7 @@ class WorkerService:
                 })
         await self._post_json_callback(job.res_url, {"results": results})
 
-    async def _run_speech_to_text(self, job: _QueuedJob) -> None:
+    async def _run_speech_to_text(self, job: _QueuedJob) -> _Notification | None:
         """Protect speechToText: fetch audio-only MP4 export, transcribe, POST JSON segments.
 
         Returns ``stt: []`` for an excluded camera, a clip without audio or speech, or a
@@ -4146,18 +4264,6 @@ class WorkerService:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if error is not None:
             raise RuntimeError(f"speech-to-text failed, posted empty transcript: {_format_exc(error)}")
-        self.stt_completed += 1
-        self.stt_segments += len(segments)
-        if not segments:
-            self.stt_empty += 1
-        LOG.info(
-            "STT camera=%s event=%s audio=%.1fs segments=%d (%d ms)",
-            camera_id,
-            event_id,
-            audio_seconds,
-            len(segments),
-            elapsed_ms,
-        )
         transcript = " ".join(seg["text"] for seg in segments)[:500]
         now_ms = int(time.time() * 1000)
         cam_name = self._camera_label(camera_id)
@@ -4180,6 +4286,26 @@ class WorkerService:
                 "audioSeconds": round(audio_seconds, 1),
             },
             worker_event=True,
+        )
+        self.stt_completed += 1
+        self.stt_segments += len(segments)
+        if not segments:
+            self.stt_empty += 1
+        LOG.info(
+            "STT camera=%s event=%s audio=%.1fs segments=%d (%d ms)",
+            camera_id,
+            event_id,
+            audio_seconds,
+            len(segments),
+            elapsed_ms,
+        )
+        return partial(
+            self.notifier.notify_transcript,
+            camera_id=camera_id,
+            camera_name=cam_name,
+            event_id=event_id,
+            timestamp_ms=now_ms,
+            transcript=transcript,
         )
 
     async def _classify_animal(self, vector: list[float]) -> WildlifeResult | None:
@@ -4221,11 +4347,11 @@ class WorkerService:
 
         job.frame_write = asyncio.create_task(write())
 
-    async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
+    async def _run_recognize_keyframes(self, job: _QueuedJob) -> _Notification | None:
         lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]] = []
         cached_frames: dict[int, bytes] = {}
         try:
-            await self._run_recognize_keyframes_impl(job, lpr_claim, cached_frames)
+            return await self._run_recognize_keyframes_impl(job, lpr_claim, cached_frames)
         finally:
             self._release_lpr_claim(lpr_claim)
             if job.frame_write is None and self.frame_cache is not None:
@@ -4236,7 +4362,7 @@ class WorkerService:
         job: _QueuedJob,
         lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]],
         cached_frames: dict[int, bytes],
-    ) -> None:
+    ) -> _Notification | None:
         started = time.monotonic()
         body = job.payload
         camera_id = str(body["camera"])
@@ -5207,7 +5333,13 @@ class WorkerService:
                 mid_frame,
             ),
         )
-        await self.notifier.notify(
+        if defer_animals:
+            results = self._shadow_animals(body, cached_frames | extra_frames)
+            if animal_absent:
+                await self.animal_reid.mark_absent(results)
+
+        return partial(
+            self.notifier.notify,
             camera_id=camera_id,
             camera_name=cam_name,
             event_id=event_id,
@@ -5219,11 +5351,6 @@ class WorkerService:
             thumbnail_jpeg=mid_frame,
             perception=perception,
         )
-
-        if defer_animals:
-            results = self._shadow_animals(body, cached_frames | extra_frames)
-            if animal_absent:
-                await self.animal_reid.mark_absent(results)
 
     async def _post_caption(
         self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],

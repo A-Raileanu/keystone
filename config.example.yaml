@@ -377,6 +377,8 @@ notifier:
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)
   mqtt_port: 1883
   mqtt_topic_prefix: keystone
+  mqtt_snapshot: false              # Send the middle JPEG to <prefix>/events/<cameraId>/snapshot
+  mqtt_transcript: false            # Send up to 500 characters to <prefix>/events/<cameraId>/transcript
 
 web:
   enabled: true

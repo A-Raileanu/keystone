@@ -519,6 +519,8 @@ class NotifierConfig:
     mqtt_username: str = ""
     mqtt_password: str = ""
     mqtt_topic_prefix: str = "keystone"
+    mqtt_snapshot: bool = False
+    mqtt_transcript: bool = False
 
 
 @dataclass
@@ -702,6 +704,9 @@ class Config:
         return (self.aiport.advertise_ip or self.device.advertise_ip).strip()
 
     def resolve_defaults(self) -> Config:
+        for key in ("mqtt_snapshot", "mqtt_transcript"):
+            value = getattr(self.notifier, key)
+            setattr(self.notifier, key, _as_bool(value) if isinstance(value, str) else value is True)
         if isinstance(self.device.enabled, str):
             self.device.enabled = _as_bool(self.device.enabled)
         if isinstance(self.aiport.enabled, str):
@@ -1808,6 +1813,8 @@ def load_config(
         ("MQTT_USERNAME", cfg.notifier, "mqtt_username", str),
         ("MQTT_PASSWORD", cfg.notifier, "mqtt_password", str),
         ("MQTT_TOPIC_PREFIX", cfg.notifier, "mqtt_topic_prefix", str),
+        ("MQTT_SNAPSHOT", cfg.notifier, "mqtt_snapshot", _as_bool),
+        ("MQTT_TRANSCRIPT", cfg.notifier, "mqtt_transcript", _as_bool),
         ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
