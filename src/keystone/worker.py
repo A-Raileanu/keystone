@@ -30,7 +30,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -81,18 +81,33 @@ from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
 from .event_clips import EventClips
-from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
+from .face import (
+    _MAX_META_ENTRIES,
+    _MAX_ROIS_PER_ENTRY,
+    _VEHICLE_META_SOURCES,
+    FaceEventResult,
+    FaceRecognizer,
+    Identity,
+    _meta_rois,
+    _vehicle_names,
+    _vehicle_roi_kind,
+    _VehicleNameFilter,
+    extract_native_identities,
+)
 from .frame_cache import EventFrameCache
 from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
+    MAX_PLATE_OWNERSHIP_CHECKS,
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
     PlateDetection,
     PlateEventResult,
+    PlateObservation,
     StationaryPlateFilter,
     build_lpr_inference_payload,
     same_plate_text,
     vehicle_attrs_from_vlm,
+    vehicle_boxes_show_motion,
 )
 from .lpr_reader import OpenAIPlateReader
 from .native_face import build_face_inference_payload, deduplicate_event_faces
@@ -1001,6 +1016,12 @@ def _clip_meta_coord(coord: Any) -> list[float] | None:
     return [float(left), float(top), float(width), float(height)]
 
 
+def _meta_integer(raw: Any) -> int | None:
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        return int(raw)
+    return _as_tracker_id(raw)
+
+
 def extract_meta_regions(
     meta: Any, *, malformed: Counter[str] | None = None
 ) -> list[tuple[int, int, list[float], str | None, float]]:
@@ -1010,27 +1031,23 @@ def extract_meta_regions(
             malformed["source"] += 1
         return []
     regions: list[tuple[int, int, list[float], str | None, float]] = []
-    for item in meta[:256]:
+    for item in meta[:_MAX_META_ENTRIES]:
         if not isinstance(item, dict):
             if malformed is not None:
                 malformed["entry"] += 1
             continue
         ts = item.get("ts")
-        rois = item.get("roi")
-        roi_list = rois if isinstance(rois, list) else [rois]
+        roi_list = _meta_rois(item)
         if type(ts) is not int:
             if malformed is not None:
-                malformed["timestamp"] += min(len(roi_list), 64)
+                malformed["timestamp"] += min(len(roi_list), _MAX_ROIS_PER_ENTRY)
             continue
-        for roi in roi_list[:64]:
+        for roi in roi_list[:_MAX_ROIS_PER_ENTRY]:
             if not isinstance(roi, dict):
                 if malformed is not None:
                     malformed["roi"] += 1
                 continue
-            raw_tracker = roi.get("trackerId", roi.get("trackerID"))
-            tracker = _as_tracker_id(raw_tracker)
-            if isinstance(raw_tracker, str) and re.fullmatch(r"[0-9]{1,20}", raw_tracker):
-                tracker = int(raw_tracker)
+            tracker = _meta_integer(roi.get("trackerId", roi.get("trackerID")))
             coord = _clip_meta_coord(roi.get("coord"))
             if tracker is None or coord is None:
                 if malformed is not None:
@@ -1210,7 +1227,229 @@ def event_may_contain_people(body: dict[str, Any]) -> bool:
     return not kinds or bool(kinds & {"person", "face"})
 
 
-_VEHICLE_META_SOURCES = ("vehicleMeta", "thumbnailMeta", "roiMeta")
+# Enough for every pair of 128 distinct positions, shared across the whole event.
+_MAX_VEHICLE_MOTION_PAIRS = 8192
+type _Box = tuple[float, float, float, float]
+
+
+def _roi_tracker_ids(roi: dict[str, Any]) -> set[int | None]:
+    return {_meta_integer(roi[key]) for key in ("trackerId", "trackerID") if key in roi}
+
+
+def _contains_plate(bounds: _Box, plate_box: _Box) -> bool:
+    left, top, right, bottom = bounds
+    x1, y1, x2, y2 = plate_box
+    return left <= x1 < x2 <= right and top <= y1 < y2 <= bottom
+
+
+@dataclass
+class _VehicleEvidence:
+    observations: list[PlateObservation]
+    positions: dict[int, set[_Box]]
+    name_times: dict[tuple[str, int], set[int | None]]
+    by_time: dict[int | None, set[tuple[int, _Box]]] = field(default_factory=dict)
+    ownership_checks: int = MAX_PLATE_OWNERSHIP_CHECKS
+    motion_pairs: int = _MAX_VEHICLE_MOTION_PAIRS
+
+    def unique_owner(self, plate: PlateDetection) -> bool:
+        tracker = plate.vehicle_tracker_id
+        if tracker is None or len(self.observations) > self.ownership_checks:
+            return False
+        self.ownership_checks -= len(self.observations)
+        readings: dict[int, set[_Box]] = {}
+        support_times: set[int] = set()
+        positions: set[_Box] = set()
+        for observation in self.observations:
+            ownership = observation.ownership(plate)
+            if ownership == "unrelated":
+                continue
+            if ownership == "conflict" or observation.timestamp_ms is None:
+                return False
+            readings.setdefault(observation.timestamp_ms, set()).add(observation.box_norm)
+            if ownership == "support":
+                support_times.add(observation.timestamp_ms)
+                positions.add(observation.box_norm)
+
+        name_times = self.name_times[plate.text, tracker]
+        if not positions or not name_times:
+            return False
+        # Check every relevant read. At a name time without a supporting read,
+        # every known position of the target plate is still possible.
+        return all(self._owns_at(tracker, ts, boxes) for ts, boxes in readings.items()) and all(
+            self._owns_at(tracker, ts, positions) for ts in name_times if ts not in support_times
+        )
+
+    def _owns_at(self, tracker: int, ts: int | None, plate_boxes: set[_Box]) -> bool:
+        """Require an owner at this time. Any possibly coincident box can disprove ownership."""
+        owner_found = False
+        times = self.by_time if ts is None else (ts, None)
+        for time_ms in times:
+            group = self.by_time.get(time_ms, ())
+            cost = len(group) * len(plate_boxes)
+            if cost > self.ownership_checks:
+                return False
+            self.ownership_checks -= cost
+            for tid, box in group:
+                if tid != tracker:
+                    if any(_contains_plate(box, p) for p in plate_boxes):
+                        return False
+                elif not all(_contains_plate(box, p) for p in plate_boxes):
+                    return False
+                elif time_ms == ts:
+                    owner_found = True
+        return owner_found
+
+    def stationary(self, tracker: int) -> bool:
+        boxes = self.positions.get(tracker)
+        if not boxes:
+            return False
+        cost = math.comb(len(boxes), 2)
+        if cost > self.motion_pairs:
+            return False
+        self.motion_pairs -= cost
+        return not any(vehicle_boxes_show_motion(a, b) for a, b in itertools.combinations(boxes, 2))
+
+
+def _vehicle_evidence(
+    body: dict[str, Any], candidates: set[tuple[str, int]], result: PlateEventResult,
+) -> _VehicleEvidence | None:
+    """Index the whole event before deciding whether to omit even the first occurrence of a name."""
+    observations = result.ownership_observations()
+    if observations is None:
+        return None
+    evidence = _VehicleEvidence(observations, {tid: set() for _, tid in candidates}, {k: set() for k in candidates})
+    for source in _VEHICLE_META_SOURCES:
+        if source not in body:
+            continue
+        meta = body[source]
+        if not isinstance(meta, list) or len(meta) > _MAX_META_ENTRIES:
+            return None
+        for entry in meta:
+            if not isinstance(entry, dict):
+                return None
+            ts = _meta_integer(entry.get("ts"))
+            rois = _meta_rois(entry)
+            if len(rois) > _MAX_ROIS_PER_ENTRY:
+                return None
+            for roi in rois:
+                if not isinstance(roi, dict):
+                    return None
+                kind = _vehicle_roi_kind(source, roi)
+                if kind in _SNAPSHOT_TYPES and kind != "vehicle":
+                    continue
+                ids = _roi_tracker_ids(roi)
+                if not ids or ids == {None}:
+                    return None
+                raw = roi.get("coord")
+                coord = _clip_meta_coord(raw)
+                box = _pad_xywh_1000(coord, margin=0) if coord is not None else None
+                for tid in ids:
+                    if tid is None:
+                        continue
+                    if box is not None:
+                        evidence.by_time.setdefault(ts, set()).add((tid, box))
+                    if len(ids) > 1 or box is None or coord != raw or kind != "vehicle":
+                        evidence.positions.pop(tid, None)
+                    elif tid in evidence.positions:
+                        evidence.positions[tid].add(box)
+                        for name in _vehicle_names(roi):
+                            if (times := evidence.name_times.get((name, tid))) is not None:
+                                times.add(ts)
+    return evidence
+
+
+def _protect_vehicle_name_filter(
+    body: dict[str, Any],
+    result: PlateEventResult | None,
+    *,
+    enabled: bool,
+    dropped_plates: Sequence[PlateDetection],
+    local_plate_aliases: Sequence[PlateDetection],
+    reader_texts: Iterable[str] = (),
+) -> _VehicleNameFilter | None:
+    """Check each raw name against this job's plate detections before display-name mapping."""
+    suppressed = result.suppressed_plates if result else []
+    debug = LOG.isEnabledFor(logging.DEBUG)
+    if not debug and not (enabled and suppressed):
+        return None
+    suppressed_texts = {p.text for p in suppressed} if debug else set()
+    candidates: dict[str, dict[int, list[PlateDetection]]] = {}
+    if enabled and result is not None and suppressed:
+        # Keep evidence from both sides of the optional second read.
+        reads = [*result.plates, *dropped_plates, *local_plate_aliases]
+        conflicting_texts = {p.text for p in reads}
+        conflicting_texts.update(reader_texts)
+        kept_trackers = {p.vehicle_tracker_id for p in reads}
+        for read in reads:
+            kept_trackers.update(read._other_trackers)
+        for plate in suppressed:
+            tid = plate.vehicle_tracker_id
+            if tid is None or plate.text in conflicting_texts or tid in kept_trackers:
+                continue
+            if not plate._contributors and (plate._other_trackers or len(plate.observed_boxes) > 1):
+                # A summary alone cannot place multiple positions or origins in time.
+                continue
+            candidates.setdefault(plate.text, {}).setdefault(tid, []).append(plate)
+
+    logged = 0
+
+    @cache
+    def evidence() -> _VehicleEvidence | None:
+        targets = {(text, tid) for text, by_tracker in candidates.items() for tid in by_tracker}
+        return _vehicle_evidence(body, targets, result) if result is not None else None
+
+    @cache
+    def can_omit(raw: str, tracker: int) -> bool:
+        event = evidence()
+        return (
+            event is not None
+            and all(event.unique_owner(p) for p in candidates[raw][tracker])
+            and event.stationary(tracker)
+        )
+
+    def skip(source: str, key: str, raw: str, roi: dict[str, Any]) -> bool | None:
+        nonlocal logged
+        if source not in _VEHICLE_META_SOURCES:
+            return None
+        by_tracker = candidates.get(raw, {})
+        log_roi = debug and logged < 16
+        if not log_roi and not by_tracker:
+            return None
+        tracker = None
+        if by_tracker and _vehicle_roi_kind(source, roi) == "vehicle":
+            ids = _roi_tracker_ids(roi)
+            if len(ids) == 1:
+                (tracker,) = ids
+        omit = None
+        if tracker is not None and tracker in by_tracker:
+            omit = can_omit(raw, tracker)
+        if log_roi:
+            raw_coord = roi.get("coord")
+            coord = _clip_meta_coord(raw_coord)
+            if coord and (raw_coord[0] + raw_coord[2] > 1001 or raw_coord[1] + raw_coord[3] > 1001):
+                coord = None
+            if coord is None:
+                position = "invalid" if "coord" in roi else "missing"
+            else:
+                position = ", ".join(f"{v:g}" for v in coord)
+            LOG.debug(
+                "Protect vehicle ROI source=%s key=%s coord=%s local_suppressed=%s action=%s",
+                source, key, position, raw in suppressed_texts, "skip" if omit else "keep",
+            )
+            logged += 1
+        return omit
+
+    return skip
+
+
+def _iter_vehicle_regions(
+    body: dict[str, Any],
+) -> Iterable[tuple[int, int, list[float], float]]:
+    """Yield vehicle boxes before clip filtering or confidence deduplication."""
+    for source in _VEHICLE_META_SOURCES:
+        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
+            if source == "vehicleMeta" or (kind or "").lower() == "vehicle":
+                yield tracker, ts, coord, conf
 
 
 def collect_vehicle_regions(
@@ -1222,17 +1461,12 @@ def collect_vehicle_regions(
     their objectType is ``vehicle``. One box per (ts, tracker), keeping the most confident.
     """
     best: dict[tuple[int, int], tuple[tuple[float, float, float, float], float]] = {}
-    for source in _VEHICLE_META_SOURCES:
-        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
-            if not start_ms <= ts <= end_ms:
-                continue
-            if source != "vehicleMeta" and (kind or "").lower() != "vehicle":
-                continue
-            x, y, w, h = coord
-            box = (x / 1000.0, y / 1000.0, min(1.0, (x + w) / 1000.0), min(1.0, (y + h) / 1000.0))
-            key = (ts, tracker)
-            if key not in best or conf > best[key][1]:
-                best[key] = (box, conf)
+    for tracker, ts, coord, conf in _iter_vehicle_regions(body):
+        if not start_ms <= ts <= end_ms:
+            continue
+        key = (ts, tracker)
+        if key not in best or conf > best[key][1]:
+            best[key] = (_pad_xywh_1000(coord, margin=0), conf)
     out: dict[int, list[tuple[int, tuple[float, float, float, float], float]]] = {}
     for (ts, tracker), (box, conf) in sorted(best.items()):
         out.setdefault(ts, []).append((tracker, box, conf))
@@ -2372,6 +2606,7 @@ class WorkerService:
         else:
             timestamps = [ts for ts in fallback_ts if clip_start <= ts <= clip_end][:max_frames]
         frames: list[tuple[int | None, bytes, list[tuple[int, tuple[float, float, float, float]]]]] = []
+        unreliable_timestamps: set[int] = set()
         camera_id = str(body.get("camera") or "")
         is_stationary = (
             partial(self._stationary_plates.is_stationary, camera_id)
@@ -2388,11 +2623,14 @@ class WorkerService:
                     data = await self._extract_frame(
                         mp4_bytes, (ts - clip_start) / 1000.0, max_side=2560
                     )
+                if isinstance(data, _EndOfClipFrame) or self._clip_frame_ts(mp4_bytes, clip_start, ts) != ts:
+                    unreliable_timestamps.add(ts)
                 regions = [(tracker, box) for tracker, box, _conf in regions_by_ts.get(ts, [])]
                 frames.append((ts, data, regions))
             if not frames:
                 return None
             result = await self.lpr.analyze_frames(frames, is_stationary=is_stationary)
+            result.unreliable_timestamps = unreliable_timestamps
         except Exception as exc:
             self.lpr.last_error = f"{type(exc).__name__}: {exc}"
             LOG.warning("License plate recognition failed (event=%s): %s", body.get("event"), exc)
@@ -4679,26 +4917,33 @@ class WorkerService:
         lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
         dropped_plates: list[PlateDetection] = []
         local_plate_aliases: list[PlateDetection] = []
+        filter_protect = self.config.lpr.stationary_apply_to_protect
+        reader_texts: set[str] = set()
         if plate_result is not None:
             await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
             if self.lpr_reader is not None and plate_result.plates and self._can_record_plates(body):
                 local_reads = plate_result.plates
+                # Capture vetoes separately from acceptance. A batch timeout keeps the local
+                # uploads, but must not discard a legible reply from any completed crop.
+                on_legible = reader_texts.add if filter_protect and plate_result.suppressed_plates else None
                 budget = max(0.0, job.deadline - time.monotonic() - _PLATE_READER_HEADROOM_S)
                 try:
                     async with asyncio.timeout(budget):
-                        reads = await asyncio.gather(*(self.lpr_reader.read(plate) for plate in local_reads))
+                        results = await asyncio.gather(
+                            *(self.lpr_reader.read_with_evidence(plate, on_legible=on_legible) for plate in local_reads)
+                        )
                 except TimeoutError:
                     LOG.warning(
                         "OpenAI plate reader ran out of time for event=%s; keeping local reads", event_id
                     )
-                    reads = local_reads
-                plate_result.plates = []
-                for local, read in zip(local_reads, reads, strict=True):
-                    if read is None:
-                        dropped_plates.append(local)
-                    else:
-                        plate_result.plates.append(read)
-                        if local.text != read.text:
+                else:
+                    plate_result.plates = []
+                    for local, result in zip(local_reads, results, strict=True):
+                        if result.plate is None:
+                            dropped_plates.append(local)
+                            continue
+                        plate_result.plates.append(result.plate)
+                        if local.text != result.plate.text:
                             local_plate_aliases.append(local)
             self.lpr_plates += len(plate_result.plates)
         has_unreported_plates = bool(dropped_plates or (plate_result and plate_result.suppressed_plates))
@@ -4711,7 +4956,18 @@ class WorkerService:
                 plate_result.frames_scanned,
                 lpr_total_ms,
             )
-        native_identities = extract_native_identities(body, known_vehicles=self.config.vehicles)
+        native_identities = extract_native_identities(
+            body,
+            known_vehicles=self.config.vehicles,
+            skip_vehicle_name=_protect_vehicle_name_filter(
+                body,
+                plate_result,
+                enabled=filter_protect,
+                dropped_plates=dropped_plates,
+                local_plate_aliases=local_plate_aliases,
+                reader_texts=reader_texts,
+            ),
+        )
         direct_identities = self._merge_identities(
             native_identities,
             face_result.identities if face_result else [],
