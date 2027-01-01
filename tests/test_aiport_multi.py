@@ -116,7 +116,9 @@ def test_extra_ports_reject_duplicate_mac(tmp_path: Path):
 
 
 class _FakePort:
-    def __init__(self, hostname: str, *, adopted: bool, error: str | None, cameras: list[str]):
+    def __init__(
+        self, hostname: str, *, adopted: bool, error: str | None, cameras: list[str], crop_scans: int = 0
+    ):
         self._status = {
             "enabled": True,
             "hostname": hostname,
@@ -133,7 +135,16 @@ class _FakePort:
             "audioEventsByType": {"alrmBark": 1},
             "totalFaces": 0,
             "totalPlates": 3,
-            "packageDetection": {"enabled": True, "totalPackages": 1},
+            "animalVerification": {"enabled": True, "promptsReady": crop_scans > 0, "checked": crop_scans},
+            "motionCrops": {
+                "limit": 2,
+                "types": ["animal"],
+                "scans": crop_scans,
+                "hits": 1,
+                "clipAnimals": {"enabled": True, "promptsReady": crop_scans > 0, "checked": crop_scans},
+            },
+            # The package model is shared, so every port reports the same scan count.
+            "packageDetection": {"enabled": True, "scansRun": 7, "totalPackages": 1},
             "pairedCameras": [{"deviceId": cam} for cam in cameras],
         }
 
@@ -145,7 +156,7 @@ def test_combined_status_sums_counters_and_tags_cameras_by_port():
     merged = combined_status(
         [
             _FakePort("port-a", adopted=True, error=None, cameras=["CAM1", "CAM2"]),
-            _FakePort("port-b", adopted=False, error="offline", cameras=["CAM3"]),
+            _FakePort("port-b", adopted=False, error="offline", cameras=["CAM3"], crop_scans=5),
         ]  # type: ignore[list-item]
     )
     assert merged["hostname"] == "port-a"
@@ -155,7 +166,15 @@ def test_combined_status_sums_counters_and_tags_cameras_by_port():
     assert merged["totalSmartEvents"] == 4
     assert merged["totalPlates"] == 6
     assert merged["audioEventsByType"] == {"alrmBark": 2}
-    assert merged["packageDetection"] == {"enabled": True, "totalPackages": 2}
+    assert merged["animalVerification"] == {"enabled": True, "promptsReady": True, "checked": 5}
+    assert merged["motionCrops"] == {
+        "limit": 2,  # a setting, not a counter
+        "types": ["animal"],
+        "scans": 5,
+        "hits": 2,
+        "clipAnimals": {"enabled": True, "promptsReady": True, "checked": 5},
+    }
+    assert merged["packageDetection"] == {"enabled": True, "scansRun": 7, "totalPackages": 2}
     assert [(cam["deviceId"], cam["aiport"]) for cam in merged["pairedCameras"]] == [
         ("CAM1", "port-a"),
         ("CAM2", "port-a"),
