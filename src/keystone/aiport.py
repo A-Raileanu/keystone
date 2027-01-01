@@ -5410,11 +5410,20 @@ _SUMMED_STATUS_KEYS = ("connections", "totalSmartEvents", "totalAudioEvents", "t
 _PORT_SUMMARY_KEYS = ("hostname", "advertiseIp", "mac", "adopted", "connected", "lastError")
 
 
+def _combined_clip_status(statuses: Sequence[dict[str, int | bool]]) -> dict[str, int | bool]:
+    """Sum the counters of a per-port CLIP checker; its flags are true when any port's are."""
+    return {
+        key: any(s[key] for s in statuses) if isinstance(value, bool) else sum(s[key] for s in statuses)
+        for key, value in statuses[0].items()
+    }
+
+
 def combined_status(ports: Sequence[AiPortService]) -> dict[str, Any]:
     """One status for every AI Port: shared settings from the first, per-port fields combined.
 
     Paired cameras carry the hostname of the port that serves them and ``ports`` lists each
-    port's identity and adoption state.
+    port's identity and adoption state. The package and audio models are shared between ports,
+    so the first port's model counters already cover them all.
     """
     statuses = [port.status() for port in ports]
     merged = dict(statuses[0])
@@ -5426,6 +5435,14 @@ def combined_status(ports: Sequence[AiPortService]) -> dict[str, Any]:
     for key in _SUMMED_STATUS_KEYS:
         merged[key] = sum(s[key] for s in statuses)
     merged["audioEventsByType"] = dict(sum((Counter(s["audioEventsByType"]) for s in statuses), Counter()))
+    merged["animalVerification"] = _combined_clip_status([s["animalVerification"] for s in statuses])
+    crops = [s["motionCrops"] for s in statuses]
+    merged["motionCrops"] = {
+        **crops[0],
+        "scans": sum(c["scans"] for c in crops),
+        "hits": sum(c["hits"] for c in crops),
+        "clipAnimals": _combined_clip_status([c["clipAnimals"] for c in crops]),
+    }
     merged["packageDetection"] = {
         **statuses[0]["packageDetection"],
         "totalPackages": sum(s["packageDetection"]["totalPackages"] for s in statuses),

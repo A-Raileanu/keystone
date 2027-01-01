@@ -186,6 +186,7 @@ class _FakePort:
             "adopted": False, "connected": True, "authenticated": True, "connections": 1, "lastError": None,
             "totalSmartEvents": 0, "totalAudioEvents": 0, "audioEventsByType": {}, "totalFaces": 0,
             "totalPlates": 0, "packageDetection": {"totalPackages": 0}, "pairedCameras": [],
+            "animalVerification": {}, "motionCrops": {"scans": 0, "hits": 0, "clipAnimals": {}},
         }
 
 
