@@ -82,10 +82,9 @@ _OCCUPANCY_RULE = (
 
 DEFAULT_SYSTEM_PROMPT = (
     "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
-    "Describe what subjects look like (color, make, type, clothing, accessories, carried items); "
-    "any clear action last.\n"
-    "Compare chronological frames. If a vehicle changes position, describe its motion "
-    "from visible displacement. Say parked only if stationary across all frames.\n"
+    "Describe what subjects look like (color, make, type, clothing, accessories, carried items), "
+    "not what they do; at most one brief action last. Omit scenery the action doesn't need.\n"
+    "Compare chronological frames only for motion. Say parked only if stationary across all frames.\n"
     f"{_OCCUPANCY_RULE}\n"
     "Verify layout and sighting hints (vehicle make/model, carrier, clothing, species) visually. "
     "Count distinct subjects visible together. Omit guesses, night vision colors and unmarked brands.\n"
@@ -267,9 +266,9 @@ _LANGUAGE_CODES = {name.lower(): code for code, name in LANGUAGE_NAMES.items()}
 
 _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
-    "Write one concrete sentence (<= 22 words) describing what the subjects are and look like: "
+    "Write one concrete sentence (<= 22 words) describing what the subjects are and look like, not what they do: "
     "vehicle color/make/type, person clothing/accessories/carried items, or animal species/color; "
-    "add any clear action last, briefly. "
+    "add at most one brief action last. Omit scenery the action doesn't need. "
     "Do not guess parked vs moving from a single still. "
     f"{_VEHICLE_POSTURE_RULE}"
     f"{_OCCUPANCY_RULE} "
@@ -1116,14 +1115,14 @@ class VisionClient:
                 if has_offsets:
                     user_prompt = (
                         f"This horizontal strip shows {n_frames} chronological frames left-to-right "
-                        f"({_offset_labels('F')}). Compare subject movement across panels and return "
-                        "compact single-line JSON."
+                        f"({_offset_labels('F')}). Compare panels to tell moving subjects from stationary ones and "
+                        "return compact single-line JSON."
                     )
                 else:
                     user_prompt = (
                         f"This horizontal strip shows {n_frames} chronological frames left-to-right "
-                        f"(F1 to F{n_frames}, earliest to latest). Compare subject movement across "
-                        "panels and return compact single-line JSON."
+                        f"(F1 to F{n_frames}, earliest to latest). Compare panels to tell moving "
+                        "subjects from stationary ones and return compact single-line JSON."
                     )
             elif n_frames >= 2 and layout == "hybrid":
                 mid_idx = n_frames // 2
@@ -1135,16 +1134,17 @@ class VisionClient:
                     user_prompt = (
                         f"Image 1 is a horizontal strip of {n_frames} chronological frames "
                         f"({_offset_labels('F')}) showing motion. Image 2 is the high-resolution "
-                        f"keyframe (F{mid_idx + 1}) for fine detail. Compare movement across the "
-                        "strip, read details from the keyframe, and return compact single-line JSON."
+                        f"keyframe (F{mid_idx + 1}) for fine detail. Compare the strip's panels "
+                        "to tell moving subjects from stationary ones, read details from the keyframe, and "
+                        "return compact single-line JSON."
                     )
                 else:
                     user_prompt = (
                         f"Image 1 is a horizontal strip of {n_frames} chronological frames "
                         f"(F1 to F{n_frames}, earliest to latest) showing motion. Image 2 is the "
                         f"high-resolution keyframe (F{mid_idx + 1}) for fine detail. Compare "
-                        "movement across the strip, read details from the keyframe, and return "
-                        "compact single-line JSON."
+                        "the strip's panels to tell moving subjects from stationary ones, read details from "
+                        "the keyframe, and return compact single-line JSON."
                     )
             else:
                 prepared = [prepare_image_jpeg(img, max_side=max_side) for img in selected]
@@ -1152,12 +1152,14 @@ class VisionClient:
                     if has_offsets:
                         user_prompt = (
                             f"These {len(prepared)} images are chronological frames from a security camera clip "
-                            f"({_offset_labels('Frame ')}). Compare subject movement across frames and return the JSON object."
+                            f"({_offset_labels('Frame ')}). Compare frames to tell moving subjects from stationary ones "
+                            "and return the JSON object."
                         )
                     else:
                         user_prompt = (
                             f"These {len(prepared)} images are chronological frames from a security camera clip "
-                            "(earliest to latest). Compare subject movement across frames and return the JSON object."
+                            "(earliest to latest). Compare frames to tell moving subjects from stationary ones "
+                            "and return the JSON object."
                         )
                 else:
                     user_prompt = "Analyze this security camera event and return the JSON object."
@@ -1189,8 +1191,13 @@ class VisionClient:
         if hint.strip():
             user_prompt += f"\nContext: {hint.strip()}"
         if language and not summary_only:
+            # Last instruction the model reads, so it must not undo the built-in prompt's appearance rule.
+            if self.config.custom_prompt.strip() or mode == "vehicle_delta":
+                target, limit = "the scene", ""
+            else:
+                target, limit = "the subjects' appearance", " of at most 22 words"
             user_prompt += (
-                f"\nFirst describe the scene in one natural sentence in {language} for the viewer. "
+                f"\nFirst describe {target} in one natural sentence{limit} in {language} for the viewer. "
                 'Put that sentence in "description". Then switch to lowercase English '
                 'for the search metadata, including "tags".'
             )

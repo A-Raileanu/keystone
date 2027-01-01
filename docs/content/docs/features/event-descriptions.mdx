@@ -14,6 +14,8 @@ By default, Keystone sends up to 3 chronological frames to the vision model. It 
 
 A car can pass through the view between samples. If it appears in just one frame and the others are empty, Keystone asks the model to describe a passing vehicle. A single still can show the car’s appearance and location but cannot establish that it parked or arrived.
 
+The built-in prompt asks for what subjects look like (color, make, type, clothing and carried items) in at most 22 words, with at most one brief action at the end and no unneeded scenery. To get a different style, set a [custom prompt](#custom-prompt).
+
 Keystone maps the resulting caption and tags onto Protect's built-in tag vocabulary (`ramTags`, 5,375 tags such as `tesla`, `ups`, `dog`, `backpack` and `red`), so Protect's filters and automations work with it. Optional [camera layout hints](#camera-hints) and recent sightings from other cameras give the model more context.
 
 <VisionPipelineDiagram />

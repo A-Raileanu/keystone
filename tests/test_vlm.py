@@ -209,7 +209,7 @@ def test_vision_extra_body_requires_mapping(tmp_path: Path, value: str):
 
 
 def test_vehicle_motion_and_occupant_guidance():
-    assert "If a vehicle changes position, describe its motion" in DEFAULT_SYSTEM_PROMPT
+    assert "Compare chronological frames only for motion" in DEFAULT_SYSTEM_PROMPT
     assert "Say parked only if stationary across all frames" in DEFAULT_SYSTEM_PROMPT
     assert "Do not guess parked vs moving from a single still" in _SUMMARY_SYSTEM_PROMPT
     for prompt in (DEFAULT_SYSTEM_PROMPT, _SUMMARY_SYSTEM_PROMPT):
@@ -226,10 +226,12 @@ def test_compact_prompt_rules_and_schema_compatibility():
     assert NAME_RULES.strip() in _SUMMARY_SYSTEM_PROMPT
     assert all("Alex" not in prompt for prompt in (NAME_RULES, DEFAULT_SYSTEM_PROMPT, _SUMMARY_SYSTEM_PROMPT))
     assert "chronological frames" in DEFAULT_SYSTEM_PROMPT
-    # Descriptions lead with appearance; the action is a brief afterthought
+    # Descriptions lead with appearance; the action is a brief afterthought and scenery is left out
     for prompt in (DEFAULT_SYSTEM_PROMPT, _SUMMARY_SYSTEM_PROMPT):
         assert "look like" in prompt
-        assert "clear action last" in prompt
+        assert "not what they do" in prompt
+        assert "at most one brief action last" in prompt
+        assert "Omit scenery the action doesn't need" in prompt
     assert "Model Y" not in DEFAULT_SYSTEM_PROMPT
     assert "compact single-line JSON" in DEFAULT_SYSTEM_PROMPT
     assert "omit empty keys" in DEFAULT_SYSTEM_PROMPT.lower()
@@ -722,6 +724,17 @@ async def test_vision_allowed_cameras_applies_before_image_preparation_and_reque
         assert len(payloads) == 2
 
 
+@pytest.mark.parametrize("frame_layout", ["separate", "strip", "hybrid"])
+@pytest.mark.parametrize("offsets", [None, [0.0, 1.0, 2.0]], ids=["untimed", "timed"])
+async def test_multi_frame_prompts_compare_frames_without_asking_for_movement(openai_server, frame_layout, offsets):
+    client, _, payloads = openai_server
+    frames = [_jpeg((32, 32), (shade, 0, 0)) for shade in (0, 80, 160)]
+    await client.describe(frames, frame_offsets_s=offsets, frame_layout=frame_layout)
+    user_text = payloads[0]["messages"][1]["content"][0]["text"]
+    assert "to tell moving subjects from stationary ones" in user_text
+    assert "subject movement" not in user_text
+
+
 @pytest.mark.parametrize(
     ("custom_prompt", "summary_only", "base_prompt"),
     [
@@ -756,6 +769,10 @@ async def test_description_language_prompts(
     assert context
     if localized and not summary_only:
         assert "in French" in instruction and "lowercase English" in instruction
+        # The built-in prompt asks for appearance; a custom prompt decides its own focus and length.
+        appearance = "describe the subjects' appearance in one natural sentence of at most 22 words"
+        assert (appearance in instruction) is not bool(custom_prompt)
+        assert ("describe the scene" in instruction) is bool(custom_prompt)
     else:
         assert instruction == ""
 
