@@ -142,6 +142,7 @@ class ControllerConfig:
     trusted_peers: list[str] = field(default_factory=list)
     api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
     api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
+    media_max_bytes: int = 256 * 1024 * 1024
 
 
 @dataclass
@@ -500,6 +501,7 @@ class LprConfig:
     min_plate_px: int = 24  # Minimum plate box short side (source pixels)
     max_frames: int = 6  # Frames scanned per AI Key event
     stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
+    stationary_apply_to_protect: bool = False  # Require a same-event stationary plate match
     # Plate formats used to fix look-alike characters (0/O, 1/I, 8/B ...): us, de
     plate_formats: list[str] = field(default_factory=lambda: ["us"])
     reader: str = "local"  # AI Key only
@@ -519,6 +521,8 @@ class NotifierConfig:
     mqtt_username: str = ""
     mqtt_password: str = ""
     mqtt_topic_prefix: str = "keystone"
+    mqtt_snapshot: bool = False
+    mqtt_transcript: bool = False
 
 
 @dataclass
@@ -537,6 +541,8 @@ MIN_ANALYZE_WIDTH = 320
 DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
 DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD = 0.20
 DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
+DEFAULT_TRANSCODE_BITRATE_KBPS = 8000
+DEFAULT_TRANSCODE_MAXRATE_KBPS = 12000
 
 
 WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "[::]"})
@@ -594,7 +600,7 @@ class OnvifMotionSource:
 class AiPortConfig:
     enabled: bool = False
     hostname: str = f"{DEFAULT_HOSTNAME}-aiport"
-    model: str = "UP AI PORT X"  # Supports up to 10x 1080p ONVIF cameras (3.0 capacity pts)
+    model: str = "UP AI PORT X"  # Protect allows 3.0 points for this profile.
     sysid: str = "0xa5f5"
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank
@@ -629,6 +635,7 @@ class AiPortConfig:
     # motion blobs with the shared CLIP encoder to catch wildlife COCO YOLOX misses (e.g. squirrels).
     motion_crop_clip_animals: bool = True
     motion_threshold: float = 1.8
+    motion_jpeg_draft: bool = False
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     reentry_seconds: float = 0.0
@@ -689,7 +696,9 @@ class AiPortConfig:
     package_clip_min_margin: float = 0.02
     package_scan_interval_seconds: float = 2.0
     package_threads: int = 2
-    # Additional virtual AI Ports (10 cameras each) sharing this install's models; each needs
+    transcode_bitrate_kbps: int = DEFAULT_TRANSCODE_BITRATE_KBPS
+    transcode_maxrate_kbps: int = DEFAULT_TRANSCODE_MAXRATE_KBPS
+    # Additional virtual AI Ports sharing this install's models; each needs
     # its own LAN IP because Protect adopts AI Ports on TCP 443.
     extra_ports: list[AiPortInstanceConfig] = field(default_factory=list)
 
@@ -760,6 +769,9 @@ class Config:
         return identities
 
     def resolve_defaults(self) -> Config:
+        for key in ("mqtt_snapshot", "mqtt_transcript"):
+            value = getattr(self.notifier, key)
+            setattr(self.notifier, key, _as_bool(value) if isinstance(value, str) else value is True)
         if isinstance(self.device.enabled, str):
             self.device.enabled = _as_bool(self.device.enabled)
         if isinstance(self.aiport.enabled, str):
@@ -822,6 +834,8 @@ class Config:
 
     def validate_controller(self) -> None:
         """Normalize and validate controller.* settings."""
+        if type(self.controller.media_max_bytes) is not int or self.controller.media_max_bytes <= 0:
+            raise ValueError("controller.media_max_bytes must be a positive integer")
         profile = (self.controller.control_profile or "device-service").strip().lower()
         if profile not in CONTROL_PROFILES:
             raise ValueError(
@@ -911,7 +925,7 @@ class Config:
         from .lpr import normalize_detector, normalize_ocr_model, normalize_plate_formats
 
         lpr = self.lpr
-        for key in ("enabled", "native_protect", "auto_download"):
+        for key in ("enabled", "native_protect", "auto_download", "stationary_apply_to_protect"):
             if isinstance(getattr(lpr, key), str):
                 setattr(lpr, key, _as_bool(getattr(lpr, key)))
         lpr.detector = normalize_detector(lpr.detector)
@@ -1036,10 +1050,24 @@ class Config:
             if canonical not in thumbnail_priority:
                 thumbnail_priority.append(canonical)
         self.aiport.thumbnail_priority = thumbnail_priority
+        draft = self.aiport.motion_jpeg_draft
+        if isinstance(draft, str) and draft.strip().lower() in _BOOL_STRINGS:
+            self.aiport.motion_jpeg_draft = _as_bool(draft)
+        if not isinstance(self.aiport.motion_jpeg_draft, bool):
+            raise ValueError("aiport.motion_jpeg_draft must be a boolean")
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
             raise ValueError("aiport.substream_discovery must be a boolean")
+        for key in ("transcode_bitrate_kbps", "transcode_maxrate_kbps"):
+            value = getattr(self.aiport, key)
+            if isinstance(value, str) and value.strip().isdecimal():
+                value = int(value)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"aiport.{key} must be a positive integer")
+            setattr(self.aiport, key, value)
+        if self.aiport.transcode_maxrate_kbps < self.aiport.transcode_bitrate_kbps:
+            raise ValueError("aiport.transcode_maxrate_kbps must be >= aiport.transcode_bitrate_kbps")
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
@@ -1664,6 +1692,7 @@ def load_config(
         ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
         ("CONTROLLER_SEARCH_PORT", cfg.controller, "search_port", int),
         ("CONTROLLER_MEDIA_PORT", cfg.controller, "media_port", int),
+        ("CONTROLLER_MEDIA_MAX_BYTES", cfg.controller, "media_max_bytes", int),
         ("CONTROLLER_PROFILE", cfg.controller, "control_profile", str),
         ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
@@ -1728,6 +1757,8 @@ def load_config(
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
         ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
+        ("AIPORT_TRANSCODE_BITRATE_KBPS", cfg.aiport, "transcode_bitrate_kbps", int),
+        ("AIPORT_TRANSCODE_MAXRATE_KBPS", cfg.aiport, "transcode_maxrate_kbps", int),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
@@ -1889,6 +1920,7 @@ def load_config(
         ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
         ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
+        ("LPR_STATIONARY_APPLY_TO_PROTECT", cfg.lpr, "stationary_apply_to_protect", _as_bool),
         ("LPR_PLATE_FORMATS", cfg.lpr, "plate_formats", str),
         ("LPR_READER", cfg.lpr, "reader", str),
         ("LPR_OPENAI_BASE_URL", cfg.lpr, "openai_base_url", str),
@@ -1902,6 +1934,8 @@ def load_config(
         ("MQTT_USERNAME", cfg.notifier, "mqtt_username", str),
         ("MQTT_PASSWORD", cfg.notifier, "mqtt_password", str),
         ("MQTT_TOPIC_PREFIX", cfg.notifier, "mqtt_topic_prefix", str),
+        ("MQTT_SNAPSHOT", cfg.notifier, "mqtt_snapshot", _as_bool),
+        ("MQTT_TRANSCRIPT", cfg.notifier, "mqtt_transcript", _as_bool),
         ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),

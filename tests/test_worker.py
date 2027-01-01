@@ -1,11 +1,13 @@
 import asyncio
+import json
 import logging
+import shutil
 import time
 from contextlib import asynccontextmanager, closing
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -15,13 +17,16 @@ from keystone.config import Config
 from keystone.face import Identity
 from keystone.history import HistoryStore
 from keystone.history_query import HistoryQuery, query_history
+from keystone.notifier import EventNotifier
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
 from keystone.worker import (
     MediaClip,
     MediaFetchError,
+    MediaTooLargeError,
     WorkerService,
+    _max_embedding_similarity,
     caption_evidence,
     count_person_trackers,
     event_detection_types,
@@ -29,6 +34,15 @@ from keystone.worker import (
 )
 
 VECTOR = [1.0] + [0.0] * 767
+
+
+def test_multi_view_similarity_ignores_invalid_pairs_and_reuses_non_unit_views():
+    queries = [[], [0.0, 3.0], [4.0, 0.0]]
+    assert _max_embedding_similarity(queries, [[3.0, 4.0], [-1.0, 0.0]]) == pytest.approx(0.8)
+    assert _max_embedding_similarity(queries, []) == -1.0
+    assert _max_embedding_similarity(queries, [[], [1.0]]) == -1.0
+    assert _max_embedding_similarity(queries, [[0.0, 0.0]]) == 0.0
+    assert _max_embedding_similarity(queries, [[-3.0, -4.0]]) == pytest.approx(-0.6)
 
 
 @pytest.fixture
@@ -48,7 +62,7 @@ def worker(tmp_path, request):
             embed_image_crops=AsyncMock(side_effect=lambda frame, boxes: [VECTOR for _ in boxes])
         ),
         RamTagVocabulary(),
-        SimpleNamespace(notify=AsyncMock()),
+        SimpleNamespace(enabled=True, wants_thumbnail=True, notify=AsyncMock()),
         client_ssl_context=None,
         media_fingerprint="00" * 32,
     )
@@ -62,7 +76,8 @@ def worker(tmp_path, request):
 async def execute(worker, command, payload):
     await worker.submit({"command": command, "payload": payload})
     job = worker._queue.get_nowait()
-    await worker._execute(job)
+    if notify := await worker._execute(job):
+        await notify()
 
 
 @pytest.mark.parametrize("video", [True, False])
@@ -144,6 +159,56 @@ EXPORT_PATH = "/internal/aiprocessors/video/export"
 EXPORT_URL = f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={EXPORT_START + 15_000}&format=ubv"
 
 
+def mock_media_response(worker, body, declared):
+    worker.config.controller.media_max_bytes = 64
+    worker._export_retry_delays = (0.0, 0.0)
+    worker._session = MagicMock()
+    headers = {"x-start-timestamp": str(EXPORT_START)}
+    if declared is not None:
+        headers["Content-Length"] = str(declared)
+    response = MagicMock(status=200, headers=headers, content_length=declared)
+    response.read = AsyncMock(return_value=body)
+
+    async def chunks():
+        yield body[:32]
+        yield body[32:]
+
+    response.content.iter_chunked.return_value = chunks()
+    worker._session.get.return_value.__aenter__.return_value = response
+    return response
+
+
+@pytest.mark.parametrize("declared", [64, None])
+async def test_fetch_media_at_limit(worker, declared):
+    body = b"a" * 32 + b"b" * 32
+    response = mock_media_response(worker, body, declared)
+    data, headers = await worker._fetch_media(EXPORT_URL)
+    assert type(data) is bytes and data == body
+    assert headers is response.headers
+
+
+@pytest.mark.parametrize("declared", [65, None, 32])
+async def test_fetch_media_rejects_oversize_without_retry(worker, declared):
+    response = mock_media_response(worker, b"x" * 65, declared)
+    url = f"https://user:secret@192.0.2.1{EXPORT_URL}"
+    with pytest.raises(MediaTooLargeError, match="64 bytes") as error:
+        await worker._fetch_media(url)
+    assert all(part not in str(error.value) for part in ("192.0.2.1", "secret", EXPORT_PATH, "camera="))
+    worker._session.get.assert_called_once()
+    response.read.assert_not_awaited()
+    if declared == 65:
+        response.content.iter_chunked.assert_not_called()
+
+
+async def test_fetch_media_retries_video_404_before_size_check(worker):
+    response = mock_media_response(worker, b"ok", 2)
+    missing = MagicMock(status=404, content_length=65)
+    worker._session.get.return_value.__aenter__.side_effect = [missing, response]
+    assert await worker._fetch_media(EXPORT_URL) == (b"ok", response.headers)
+    missing.read.assert_not_called()
+    missing.content.iter_chunked.assert_not_called()
+
+
 @pytest.fixture
 def seeks(monkeypatch):
     """Stand in for ffmpeg and record where each frame extraction seeks to."""
@@ -177,6 +242,43 @@ def test_export_lead_seconds(first_frame, lead):
     assert export_lead_seconds("/internal/files/image", headers) == 0.0
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+@pytest.mark.parametrize("variable_rate", [False, True])
+async def test_nearby_caption_frames_match_separate_seeks(worker, tmp_path, variable_rate):
+    worker.config.ffmpeg_path = "ffmpeg"
+    del worker._extract_frame
+    path = tmp_path / "input.mp4"
+    args = [
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+        "-i", "testsrc2=size=320x180:rate=30:duration=3",
+    ]
+    if variable_rate:
+        args.extend(["-vf", "select='mod(n,3)'", "-fps_mode", "vfr"])
+    proc = await asyncio.create_subprocess_exec(
+        *args, "-c:v", "mpeg4", "-video_track_timescale", "600", str(path),
+    )
+    assert await proc.wait() == 0
+    clip = MediaClip(path.read_bytes())
+    clip.lead_s = -0.3 if variable_rate else 0.45
+    times = [1250, 1623, 2000]
+    details = frozenset({1623})
+    frames = await worker._nearby_caption_frames(clip, 1000, times, details)
+    for ts in times:
+        assert frames[ts] == await worker._caption_frame(clip, (ts - 1000) / 1000, ts in details)
+
+    # At 600 ticks/s, rounding both a fractional seek and a relative trim can
+    # put the second request on the 1400 ms frame instead of the following one.
+    clip.lead_s = 0.0
+    frames = await worker._nearby_caption_frames(clip, 0, [1004, 1401], frozenset())
+    for ts in (1004, 1401):
+        assert frames[ts] == await worker._extract_frame(clip, ts / 1000)
+
+    # Do not attach detection boxes to a substitute frame from the end of the clip.
+    frames = await worker._nearby_caption_frames(clip, 1000, [3100, 4500], frozenset())
+    assert list(frames) == [3100]
+    assert await worker._nearby_caption_frames(clip, 1000, [1000, 3500], frozenset()) == {}
+
+
 async def test_only_video_exports_carry_a_lead(worker):
     del worker._fetch_bytes
     worker._fetch_media = AsyncMock(
@@ -195,6 +297,27 @@ async def test_extract_frame_seeks_from_the_clips_first_frame(worker, seeks):
     await worker._extract_frame(late, 4.5)
     await worker._extract_frame(b"mp4", 2.0)
     assert seeks == ["0.000", "1.500", "2.000"]
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_cancelled_frame_extraction_reaps_decoder(worker, monkeypatch, stalled):
+    del worker._extract_frame
+    proc = Mock(returncode=None)
+    proc.communicate = AsyncMock(side_effect=asyncio.CancelledError)
+
+    async def wait():
+        if stalled and not proc.kill.called:
+            raise TimeoutError
+        proc.returncode = -9 if stalled else -15
+        return proc.returncode
+
+    proc.wait = AsyncMock(side_effect=wait)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    with pytest.raises(asyncio.CancelledError):
+        await worker._extract_frame(b"mp4", 1.0)
+    proc.terminate.assert_called_once()
+    assert proc.kill.call_count == int(stalled)
+    assert proc.wait.await_count == (2 if stalled else 1)
 
 
 async def test_end_of_clip_fallback_is_only_a_wide_view(worker, monkeypatch):
@@ -985,6 +1108,62 @@ async def test_person_thumbnail_tag_respects_explicit_empty_scene(worker, subjec
     assert thumbnail["imgEmbed"] == VECTOR
 
 
+@pytest.mark.parametrize(
+    ("description", "subjects", "expected_present", "expected_absent"),
+    [
+        (
+            "No vehicle or person visible in backyard patio area.",
+            [],
+            {"backyard", "area"},
+            {"person", "vehicle", "animal", "package"},
+        ),
+        (
+            "Person on deck moves slightly; no vehicle.",
+            ["person"],
+            {"person", "deck"},
+            {"vehicle"},
+        ),
+    ],
+)
+async def test_absent_subjects_excluded_from_negated_caption_tags(
+    worker, description, subjects, expected_present, expected_absent
+):
+    worker.vision.describe.return_value = VisionResult(description=description, subjects=subjects)
+    await execute(worker, "recognizeKeyFrames", {
+        "ramType": "video", "reqUrl": "/export", "resUrl": "/result", "camera": "cam",
+        "event": "evt-neg", "start": 1000, "end": 5000, "keyMoments": [3000],
+        "thumbnailMeta": [{"ts": 3000, "roi": {
+            "trackerId": 1, "coord": [600, 146, 68, 198], "objectType": "person",
+        }}],
+    })
+    payload = worker._post_ram_callback.await_args.args[1]
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    thumb_tags = {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+    assert expected_present <= scene_tags
+    assert not (expected_absent & scene_tags)
+    assert not (expected_absent & thumb_tags)
+
+
+async def test_empty_caption_preserves_out_of_window_thumbnail_class_tag(worker, long_recognize_event):
+    worker.config.vision.max_frames = 1
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "person"),
+        object_meta(2, EXPORT_START + 25_000, "vehicle"),
+    ]
+    worker.vision.describe.return_value = VisionResult(
+        description="No vehicle or person visible in driveway.",
+        subjects=[],
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert "person" not in tags_by_id[1]
+    assert tags_by_id[2] == {"vehicle"}
+
+
 async def test_tiny_animal_crop_skips_clip_wildlife_classification(worker):
     worker.wildlife.classify = AsyncMock(
         return_value=WildlifeResult("bobcat", 0.29, True, ("animal",))
@@ -1346,6 +1525,22 @@ async def test_video_notification_uses_event_start_and_middle_frame(worker, has_
     assert notification["thumbnail_jpeg"] == frames[1]
 
 
+async def test_video_caption_retries_only_missing_batch_frames(worker):
+    worker.config.vision.max_frames = 3
+    worker.config.embeddings.enabled = False
+    start = EXPORT_START
+    times = [start + ms for ms in (1000, 1500, 2000)]
+    body = caption_request("evt")["payload"]
+    body.update(start=start, end=start + 4000, keyMoments=times, thumbnailMeta=[], reqUrl=EXPORT_URL)
+    worker._nearby_caption_frames = AsyncMock(return_value={times[0]: b"first", times[2]: b"last"})
+    worker._extract_frame.return_value = b"middle"
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker._extract_frame.assert_awaited_once_with(b"media", 1.5)
+    assert worker.vision.describe.await_args.args[0] == [b"first", b"middle", b"last"]
+
+
 async def test_video_caption_preserves_key_moments_when_start_missing_from_payload_and_url(worker):
     worker.config.vision.max_frames = 1
     worker.config.embeddings.enabled = False
@@ -1645,17 +1840,6 @@ async def test_non_clip_indexing_embeds_untyped_metadata_classes(worker):
     worker.embedder.embed_text.assert_awaited_once_with("vehicle")
 
 
-@pytest.fixture
-async def worker_clock(monkeypatch):
-    # Advance admission and asyncio's timeout clock together, keeping real I/O responsive.
-    loop = asyncio.get_running_loop()
-    real_time = loop.time
-    clock = SimpleNamespace(elapsed=0)
-    monkeypatch.setattr(loop, "time", lambda: real_time() + clock.elapsed)
-    monkeypatch.setattr("keystone.worker.time", SimpleNamespace(monotonic=loop.time, time=time.time))
-    return clock
-
-
 async def test_on_demand_admission_logs_timeout(worker, caplog):
     with caplog.at_level(logging.INFO, logger="keystone.worker"):
         await worker.submit(on_demand_request())
@@ -1754,6 +1938,217 @@ async def test_caption_burst_shares_one_vision_slot(worker, worker_clock, retain
     assert (worker.completed, worker.failed) == (len(expected), 2 - len(expected))
     if not retain:
         assert "TimeoutError" in worker.caption_last_error
+
+
+async def test_slow_snapshot_outlives_caption_deadline(worker, worker_clock, mqtt_client):
+    worker.config.vision.process_past_deadline = False
+    worker.config.notifier.mqtt_host = "192.0.2.30"
+    worker.config.notifier.mqtt_snapshot = True
+    worker.notifier = EventNotifier(worker.config.notifier)
+    sent = []
+
+    async def publish(topic, payload, **kwargs):
+        if topic.endswith("/snapshot"):
+            worker_clock.elapsed = 121
+            await asyncio.sleep(0.01)
+        sent.append(topic)
+
+    mqtt_client.publish.side_effect = publish
+    await worker.submit(caption_request("late"))
+    worker_clock.elapsed = 115
+    async with running(worker):
+        # The mock advances the same clock used by this guard by six seconds.
+        await asyncio.wait_for(worker._queue.join(), 8)
+
+    worker._post_ram_callback.assert_awaited_once()
+    assert sent == ["keystone/events/cam-late", "keystone/events/cam-late/snapshot"]
+    assert (worker.completed, worker.failed, worker.caption_consecutive_failed) == (1, 0, 0)
+    assert worker.caption_last_success_at is not None
+
+
+@pytest.mark.parametrize("mode", ["caption", "snapshot", "webhook"])
+async def test_video_delivery_preserves_camera_order_without_blocking_other_cameras(worker, mqtt_client, mode):
+    config = worker.config.notifier
+    if mode == "webhook":
+        config.webhook_url = "http://192.0.2.20/hook"
+    else:
+        config.mqtt_host = "192.0.2.30"
+        config.mqtt_snapshot = mode == "snapshot"
+    worker.notifier = EventNotifier(config)
+    worker.config.embeddings.enabled = False
+    worker._extract_frame.side_effect = [b"A", b"B", b"C"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    other = asyncio.Event()
+    sent = []
+
+    async def hold_first():
+        if not started.is_set():
+            started.set()
+            await release.wait()
+
+    async def connect():
+        await hold_first()
+        return mqtt_client
+
+    async def webhook(payload, **kwargs):
+        await hold_first()
+        record(payload["eventId"])
+
+    def record(event):
+        sent.append(event)
+        if event == "C":
+            other.set()
+
+    async def publish(topic, payload, *, retain):
+        assert not retain
+        if topic.endswith("/snapshot"):
+            sent.append(payload)
+        else:
+            record(json.loads(payload)["eventId"])
+
+    mqtt_client.__aenter__.side_effect = connect
+    mqtt_client.publish.side_effect = publish
+    worker.notifier._send_webhook = AsyncMock(side_effect=webhook)
+    async with running(worker), asyncio.timeout(3):
+        for event in "ABC":
+            request = caption_request(event)
+            request["payload"]["camera"] = "other" if event == "C" else "gate"
+            await worker.submit(request)
+            if event == "A":
+                await started.wait()
+        await other.wait()
+        assert [c.args[1]["eventId"] for c in worker._post_ram_callback.await_args_list] == list("ABC")
+        assert worker.completed == 3 and worker.active == worker.failed == 0
+        assert sent == (["C", b"C"] if mode == "snapshot" else ["C"])
+        release.set()
+        await worker._queue.join()
+
+    assert sent == (["C", b"C", "A", b"A", "B", b"B"] if mode == "snapshot" else list("CAB"))
+    assert worker._delivery_count == worker._delivery_bytes == 0
+
+
+@pytest.mark.parametrize("limit", ["count", "bytes", "shutdown"])
+async def test_bounded_delivery_keeps_oldest_caption_snapshot_pairs(worker, mqtt_client, monkeypatch, limit):
+    worker.config.embeddings.enabled = False
+    worker.config.notifier.mqtt_host = "192.0.2.30"
+    worker.config.notifier.mqtt_snapshot = True
+    worker.notifier = EventNotifier(worker.config.notifier)
+    events = ["first", "second", "pending", "dropped", "fresh"]
+    frames = []
+    for color in ("red", "green", "blue", "black", "white"):
+        image = BytesIO()
+        Image.new("RGB", (512, 512), color).save(image, format="JPEG")
+        frames.append(image.getvalue())
+    worker._extract_frame.side_effect = frames
+    if limit == "bytes":
+        # Three pairs fit, but a fourth JPEG alone would exceed the remaining space.
+        monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 3 * max(map(len, frames)) + 3000)
+    else:
+        monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_COUNT", 3)
+
+    started = asyncio.Queue()
+    release = asyncio.Event()
+    processed = asyncio.Event()
+
+    async def publish(topic, payload, *, retain):
+        assert not retain
+        if topic.endswith("/snapshot"):
+            started.put_nowait(payload)
+            await release.wait()
+
+    def callback(url, payload, **kwargs):
+        if payload["eventId"] == "dropped":
+            processed.set()
+
+    mqtt_client.publish.side_effect = publish
+    worker._post_ram_callback.side_effect = callback
+    async with running(worker), asyncio.timeout(3):
+        consumers = list(worker._delivery_tasks)
+        for event, frame in zip(events[:2], frames[:2], strict=True):
+            await worker.submit(caption_request(event))
+            assert await started.get() == frame
+        for event in events[2:4]:
+            await worker.submit(caption_request(event))
+        await processed.wait()
+        assert worker.status()["notificationsDropped"] == 1
+        assert worker.completed == worker.caption_count == worker._post_ram_callback.await_count == 4
+        assert worker.active == worker.live_active == worker.failed == 0
+        assert worker._delivery_count == 3 and worker._delivery_queue.qsize() == 1
+        assert worker._delivery_bytes > sum(map(len, frames[:3]))
+        assert [item["eventId"] for item in reversed(worker.recent_activity)] == events[:4]
+        drain = asyncio.create_task(worker._queue.join())
+        await asyncio.sleep(0)
+        assert not drain.done()
+        if limit == "shutdown":
+            await worker.stop()
+            assert all(task.cancelled() for task in consumers)
+            assert not worker._tasks and not worker._delivery_tasks
+        else:
+            release.set()
+        await drain
+        await worker._delivery_queue.join()
+        assert worker._delivery_count == worker._delivery_bytes == 0
+        if limit == "shutdown":
+            release.set()
+            await worker.start()
+            await worker.submit(caption_request("fresh"))
+            await worker._queue.join()
+
+    expected = [0, 1, 4] if limit == "shutdown" else [0, 1, 2]
+    calls = mqtt_client.publish.await_args_list
+    assert len(calls) == 2 * len(expected)
+    for index, caption, snapshot in zip(expected, calls[::2], calls[1::2], strict=True):
+        topic = f"keystone/events/cam-{events[index]}"
+        assert caption.args[0] == topic and json.loads(caption.args[1])["eventId"] == events[index]
+        assert snapshot == call(f"{topic}/snapshot", frames[index], retain=False)
+    assert worker.status()["notificationsDropped"] == 1
+    assert worker._delivery_count == worker._delivery_bytes == 0
+
+
+@pytest.mark.parametrize("mode", ["disabled", "caption_only", "snapshot", "webhook", "metadata"])
+async def test_notification_byte_limit_and_inactive_transports(worker, mqtt_client, monkeypatch, mode):
+    monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 1024)
+    config = worker.config.notifier
+    config.mqtt_host = "192.0.2.30" if mode not in ("disabled", "webhook") else ""
+    config.mqtt_snapshot = mode == "snapshot"
+    config.webhook_url = "http://192.0.2.20/hook" if mode == "webhook" else ""
+    worker.notifier = EventNotifier(config)
+    worker.notifier._send_webhook = AsyncMock()
+    worker._extract_frame.return_value = b"jpeg" * 1024
+    if mode == "metadata":
+        worker.vision.describe.return_value = VisionResult(
+            description="Motion in the yard.", attributes={"details": [{"label": "庭" * 500}]}
+        )
+
+    async with running(worker), asyncio.timeout(2):
+        await worker.submit(caption_request("event"))
+        await worker._queue.join()
+
+    assert worker.completed == worker.caption_count == len(worker.recent_activity) == 1
+    assert worker.failed == worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == int(mode in ("snapshot", "webhook", "metadata"))
+    worker.notifier._send_webhook.assert_not_awaited()
+    if mode == "caption_only":
+        mqtt_client.publish.assert_awaited_once()
+        assert mqtt_client.publish.await_args.args[0] == "keystone/events/cam-event"
+    else:
+        mqtt_client.publish.assert_not_awaited()
+
+
+async def test_delivery_exception_releases_capacity_and_preserves_job_success(worker, caplog):
+    worker.notifier.notify.side_effect = [RuntimeError("private credentials"), None]
+    async with running(worker), asyncio.timeout(2):
+        for event in ("first", "second"):
+            await worker.submit(caption_request(event))
+            await worker._queue.join()
+            assert worker._delivery_count == worker._delivery_bytes == 0
+            assert all(not task.done() for task in worker._delivery_tasks)
+
+    assert worker.notifier.notify.await_count == worker.completed == worker.caption_count == 2
+    assert worker.failed == worker.caption_consecutive_failed == worker.status()["notificationsDropped"] == 0
+    assert "Notification for recognizeKeyFrames failed: RuntimeError" in caplog.text
+    assert "private credentials" not in caplog.text
 
 
 @pytest.mark.parametrize("ram_type", ["videoWithRecognition", "image"])
@@ -2138,6 +2533,31 @@ async def test_playback_extends_export_without_shifting_caption(worker, seeks):
     assert seeks == ["7.000"]
 
 
+@pytest.mark.parametrize("original_lead", [1000, 3000])
+async def test_oversize_playback_falls_back_only_to_a_different_export(worker, seeks, original_lead):
+    del worker._fetch_bytes, worker._extract_frame
+    worker.event_clips = Mock()
+    original = EXPORT_START - original_lead
+    response = mock_media_response(worker, b"mp4", 3)
+    oversized = MagicMock(status=200, content_length=65)
+    worker._session.get.return_value.__aenter__.side_effect = [oversized, response]
+    payload = {
+        "ramType": "video", "reqUrl": EXPORT_URL.replace(str(EXPORT_START), str(original)),
+        "resUrl": "/result", "camera": "cam", "event": "evt", "start": EXPORT_START,
+        "end": EXPORT_START + 15_000, "keyMoments": [EXPORT_START + 3000],
+    }
+    if original_lead == 3000:
+        with pytest.raises(MediaTooLargeError, match="64 bytes"):
+            await execute(worker, "recognizeKeyFrames", payload)
+        worker._session.get.assert_called_once()
+    else:
+        await execute(worker, "recognizeKeyFrames", payload)
+        assert [export_window(c.args[0]) for c in worker._session.get.call_args_list] == [
+            (EXPORT_START - 3000, EXPORT_START + 15_000), (original, EXPORT_START + 15_000),
+        ]
+        worker._post_ram_callback.assert_awaited_once()
+
+
 @pytest.mark.parametrize("reason", ["rejected", "stalled", "tight_deadline"])
 async def test_playback_fallback_uses_original_export_clock(worker, seeks, monkeypatch, reason):
     del worker._fetch_bytes, worker._extract_frame
@@ -2403,6 +2823,35 @@ async def test_animal_summary_review_scope_and_profiles(worker, animal_summary):
     assert next(d for d in s.snapshot()["detections"] if d["id"] == row["id"])["identity"] == "pet-one"
 
 
+@pytest.mark.parametrize("change", [
+    dict(action="remove", id="pet-two0"),  # The winner is eligible, but the margin is stale.
+    dict(action="remove", id="pet-one0"),
+    dict(action="delete", id="pet-one", confirm=True),
+    dict(action="thresholds", id="pet-one", limits=dict(
+        min_similarity=None, min_margin=1.1, single_min_similarity=None,
+    )),
+])
+async def test_animal_summary_rechecks_gallery_and_thresholds(worker, animal_summary, change):
+    store = animal_summary.store
+    await execute(worker, "recognizeKeyFrames", animal_body(1))
+    (row,) = store.snapshot()["detections"]
+    req = on_demand_request("pets")["payload"]
+    req["payload"].update(cameraId="cam-pets", timestamp=3000, trackerID=1)
+
+    async def request():
+        await execute(worker, "RequestAI", req)
+        return worker._post_json_callback.await_args.args[1]["description"]
+
+    original = "Original text!  "
+    assert await request() == original + "Recognized pet: Maple."
+    store.change(change)
+    assert await request() == original
+    store.change(dict(action="review", id=row["id"], review="pet-two"))
+    assert await request() == original + "Recognized pet: Pippin."
+    store.change(dict(action="delete", id="pet-two", confirm=True))
+    assert await request() == original
+
+
 async def test_animal_summary_corrected_unknown(worker, animal_summary):
     store = animal_summary.store
     await execute(worker, "recognizeKeyFrames", animal_body(4))
@@ -2534,8 +2983,12 @@ async def test_animal_reid_skips_box_before_first_video_frame(worker, animal_sum
     assert worker._post_ram_callback.await_args.args[1]["description"] == worker.notifier.notify.await_args.kwargs["description"]
 
 
-@pytest.mark.parametrize("visible", [True, False])
-async def test_animal_summary_respects_detail_review(worker, animal_summary, visible):
+@pytest.mark.parametrize(("visible", "cold"), [(True, False), (False, False), (False, True)])
+async def test_animal_summary_respects_detail_review(worker, animal_summary, visible, cold):
+    from keystone.animal_reid import AnimalShadow
+
+    if cold:
+        animal_summary._session = None
     body = animal_body(1, kind="video")
     body["thumbnailMeta"][0]["roi"].update(coord=[500, 200, 70, 80], subclass="cat")
 
@@ -2550,9 +3003,22 @@ async def test_animal_summary_respects_detail_review(worker, animal_summary, vis
     worker.vision.describe.side_effect = describe
     await execute(worker, "recognizeKeyFrames", body)
     assert worker.vision.describe.await_args.kwargs["single_animal"]
+    await animal_summary.close()
     animal_summary._embed.assert_called_once()
     summary = worker._post_ram_callback.await_args.args[1]["description"]
     assert summary == ("Cat in view. Recognized pet: Maple." if visible else "No animal visible.")
+
+    req = on_demand_request("pets")["payload"]
+    req["payload"].update(cameraId="cam-pets", timestamp=3000, trackerID=1)
+    await execute(worker, "RequestAI", req)
+    assert worker._post_json_callback.await_args.args[1]["description"] == summary
+
+    restarted = worker.animal_reid = AnimalShadow(worker.config)
+    (row,) = restarted.store.snapshot()["detections"]
+    assert row["identity"] == "pet-one" and row["review"] is None
+    restarted.protect_allowed = animal_summary.protect_allowed
+    await execute(worker, "RequestAI", req)
+    assert worker._post_json_callback.await_args.args[1]["description"] == summary
 
 
 @pytest.mark.parametrize("worker", [1], indirect=True)

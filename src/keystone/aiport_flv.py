@@ -20,10 +20,16 @@ from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
 from .aiport_camera_clock import MAX_PENDING_FRAMES, CameraClock
+from .config import DEFAULT_TRANSCODE_BITRATE_KBPS, DEFAULT_TRANSCODE_MAXRATE_KBPS
 from .control import join_cancelled_task
 from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
 LOG = logging.getLogger(__name__)
+
+RTSP_INPUT_OPTIONS = (
+    "-protocol_whitelist", "rtsp,rtsps,rtp,rtcp,srtp,tcp,udp,tls",
+    "-rtsp_transport", "tcp",
+)
 
 _CRED_URL_RE = re.compile(
     r"((?:rtsp|rtsps|http|https|ws|wss)://[^:\s/@]+:)[^@\s/]+(@)",
@@ -126,7 +132,11 @@ async def terminate_process(
 
 def _abort_writer(writer: asyncio.StreamWriter) -> None:
     if writer.transport is not None:
-        writer.transport.abort()
+        with contextlib.suppress(Exception):
+            writer.transport.abort()
+            return
+    with contextlib.suppress(Exception):
+        writer.close()
 
 
 async def _close_writers(
@@ -575,6 +585,7 @@ _SINK_STABLE_SECONDS = 5.0
 _FORMAT_RESTART_MIN_INTERVAL_SECONDS = 60.0
 DEFAULT_AUDIO_HEADER_TIMEOUT = 15.0  # Tolerates slow Scrypted/WebRTC cold-boot audio startup
 DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
+_FIRST_KEYFRAME_TIMEOUT_SECONDS = 30.0  # Allow slow cameras to start before applying the video stall limit
 _VIDEO_STALL_TIMEOUT_SECONDS = 20.0  # Matches the stdout read timeout, which audio alone keeps from firing
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
@@ -978,6 +989,12 @@ class VaapiTranscode:
     hardware_decode: bool
     cqp: int | None
     fallback_cqp: int | None = None
+    bitrate_kbps: int = DEFAULT_TRANSCODE_BITRATE_KBPS
+    maxrate_kbps: int = DEFAULT_TRANSCODE_MAXRATE_KBPS
+
+
+def _ffmpeg_bitrate(kbps: int) -> str:
+    return f"{kbps // 1000}M" if kbps % 1000 == 0 else f"{kbps}k"
 
 
 class FlvStreamRelay:
@@ -1346,7 +1363,10 @@ class FlvStreamRelay:
 
     def _teardown_sink_nowait(self, sink: _FlvChannelSink) -> None:
         sink.closed = True
-        self._detach_sink(sink)
+        _, writer = self._detach_sink(sink)
+        # No shutdown task owns this socket to time out a blocked flush.
+        if writer is not None:
+            _abort_writer(writer)
 
     @staticmethod
     def _detach_sink(
@@ -1401,9 +1421,8 @@ class FlvStreamRelay:
         sink.last_write_mono = 0.0
         sink.session_bytes_sent = 0
         sink.stalled_since_mono = 0.0
-        if writer is not None and not writer.is_closing():
-            with contextlib.suppress(Exception):
-                writer.close()
+        if writer is not None:
+            _abort_writer(writer)
         self.last_error = redact_credentials(reason)
         LOG.warning(
             "FLV sink %s[%s] (%s) disconnected (%s); retrying in %.1fs",
@@ -1872,8 +1891,7 @@ class FlvStreamRelay:
             "-fflags",
             # +nobuffer breaks VA-API filtergraph reinit (-38 ENOSYS) on HEVC transcode.
             "+genpts" if transcode is not None else "+genpts+nobuffer",
-            "-rtsp_transport",
-            "tcp",
+            *RTSP_INPUT_OPTIONS,
             "-probesize",
             "1000000",
             "-analyzeduration",
@@ -1896,7 +1914,10 @@ class FlvStreamRelay:
                 "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
             ])
             if transcode.cqp is None:
-                args.extend(["-b:v", "8M", "-maxrate", "12M"])
+                args.extend([
+                    "-b:v", _ffmpeg_bitrate(transcode.bitrate_kbps),
+                    "-maxrate", _ffmpeg_bitrate(transcode.maxrate_kbps),
+                ])
             else:
                 args.extend(["-rc_mode", "CQP", "-qp", str(transcode.cqp)])
             args.extend(["-force_key_frames", "source"])
@@ -2051,11 +2072,25 @@ class FlvStreamRelay:
             local_gop_tags: list[tuple[int, bytes]] = []
             local_gop_bytes = 0
             last_video_mono = time.monotonic()
+            first_keyframe_deadline = last_video_mono + _FIRST_KEYFRAME_TIMEOUT_SECONDS
+
+            keyframe_error = f"no first video keyframe within {_FIRST_KEYFRAME_TIMEOUT_SECONDS:.0f}s"
+
+            async def read_tag_part(size: int) -> bytes:
+                timeout = _VIDEO_STALL_TIMEOUT_SECONDS
+                if not self._stream_established:
+                    timeout = min(timeout, first_keyframe_deadline - time.monotonic())
+                try:
+                    return await asyncio.wait_for(proc.stdout.readexactly(size), timeout=timeout)
+                except TimeoutError as exc:
+                    if timeout < _VIDEO_STALL_TIMEOUT_SECONDS:
+                        raise TimeoutError(keyframe_error) from exc
+                    raise
 
             while not (self._stopped or self._audio_upgrade_pending) and (
                 self._sinks or self.has_local_consumers
             ):
-                tag_hdr = await asyncio.wait_for(proc.stdout.readexactly(11), timeout=20.0)
+                tag_hdr = await read_tag_part(11)
                 tag_type = tag_hdr[0]
                 data_size = (tag_hdr[1] << 16) | (tag_hdr[2] << 8) | tag_hdr[3]
                 ts_ms = (
@@ -2064,14 +2099,15 @@ class FlvStreamRelay:
                     | (tag_hdr[5] << 8)
                     | tag_hdr[6]
                 )
-                body_and_prev = await asyncio.wait_for(
-                    proc.stdout.readexactly(data_size + 4), timeout=20.0
-                )
+                body_and_prev = await read_tag_part(data_size + 4)
                 data = body_and_prev[:-4]
 
+                now_mono = time.monotonic()
+                if not self._stream_established and now_mono >= first_keyframe_deadline:
+                    raise TimeoutError(keyframe_error)
                 if tag_type == _FLV_VIDEO:
-                    last_video_mono = time.monotonic()
-                elif self._stream_established and time.monotonic() - last_video_mono > _VIDEO_STALL_TIMEOUT_SECONDS:
+                    last_video_mono = now_mono
+                elif self._stream_established and now_mono - last_video_mono > _VIDEO_STALL_TIMEOUT_SECONDS:
                     raise TimeoutError(f"no video for {_VIDEO_STALL_TIMEOUT_SECONDS:.0f}s while audio continues")
 
                 if tag_type == _FLV_SCRIPT:
@@ -2128,7 +2164,6 @@ class FlvStreamRelay:
                         LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
                         logged_nal_strip = True
 
-                now_mono = time.monotonic()
                 is_keyframe = (
                     tag_type == _FLV_VIDEO
                     and data_size >= 2

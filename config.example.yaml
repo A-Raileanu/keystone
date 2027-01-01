@@ -13,6 +13,7 @@ controller:
   control_port: 7442
   search_port: 7443
   media_port: 7444
+  media_max_bytes: 268435456        # Positive byte limit per worker media response (256 MiB). Raise for larger exports.
   control_profile: device-service   # "device-service" for Protect 7.3+, "ucp4" for strict subprotocol
   auto_pin_tls: true                # Pins Protect's TLS SHA-256 certs on first connect
   # api_key: ""                     # Optional Protect integration key for paired camera names
@@ -36,7 +37,7 @@ aiport:
   restream_tls: false               # Pull paired UniFi cameras from Protect's RTSPS restream (TCP 7441) instead of plain RTSP (7447)
   # bind_host: ""                   # Optional dedicated IP to bind :443 (defaults to device.bind_host)
   # advertise_ip: ""                # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
-  # More virtual AI Ports from this install (10 cameras each), sharing its models. Easiest: add them in
+  # More virtual AI Ports from this install, sharing its models. Easiest: add them in
   # the dashboard (Virtual AI Port → Add an AI Port). Each needs its own IPv4 address on this host
   # because Protect adopts AI Ports on TCP 443. With extra ports, the primary port binds its
   # advertise_ip instead of 0.0.0.0.
@@ -55,6 +56,7 @@ aiport:
   # Width cap for snapshot JPEGs used for thumbnails and face scans (never upscales).
   # Use 0 or a width of at least 320. Only widths above analyze_max_width enable the extra JPEG.
   snapshot_max_width: 1920
+  motion_jpeg_draft: false          # Reduce JPEG decode CPU for motion checks. Can change decisions near the threshold.
   motion_crops: 0                   # Snapshot-resolution crops scanned per frame around compact foreground motion, e.g. 1 (0 = off, max 4)
   motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
   motion_crop_clip_animals: true    # Also classify small unexplained foreground-motion blobs with shared CLIP (catches squirrels/wildlife COCO misses)
@@ -96,6 +98,8 @@ aiport:
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
   flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
   substream_discovery: true         # Query ONVIF GetProfiles so Protect video2/video3 use the camera's H.264 substream
+  transcode_bitrate_kbps: 8000      # VA-API relay target in kbps (bitrate mode only)
+  transcode_maxrate_kbps: 12000     # Maximum in kbps, at least the target
   # Optional second look at YOLOX animal candidates using the existing search CLIP encoder.
   animal_clip_verify: false
   animal_clip_min_margin: -0.02     # Required best animal minus best look-alike cosine score
@@ -366,6 +370,7 @@ lpr:
   min_plate_px: 24                  # Ignore plates whose short side is smaller (source pixels)
   max_frames: 6                     # Vehicle frames scanned per AI Key event
   stationary_cooldown_seconds: 3600 # Suppress same-position repeats per AI Key camera, near-identical reads included (0 disables)
+  stationary_apply_to_protect: false # Also skip a matching Protect plate name when the same event confirms its position
   plate_formats: [us]               # Fix look-alikes (0/O, 1/I, 8/B ...) for these plate formats: us, de.
                                     # A plate the OCR assigns to a country only uses that country's format.
                                     # With no clear country, every listed format applies, but a fix then
@@ -382,6 +387,8 @@ notifier:
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)
   mqtt_port: 1883
   mqtt_topic_prefix: keystone
+  mqtt_snapshot: false              # Send the middle JPEG to <prefix>/events/<cameraId>/snapshot
+  mqtt_transcript: false            # Send up to 500 characters to <prefix>/events/<cameraId>/transcript
 
 web:
   enabled: true

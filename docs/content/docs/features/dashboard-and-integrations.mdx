@@ -42,6 +42,10 @@ Keystone runs a local status page on `127.0.0.1:8088` (no login).
 
 The **Find Anything** card shows the search database state, the number of text and image queries served and the progress of [backfill](/docs/features/find-anything/#backfill). The **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. You can switch between light and dark themes from the header.
 
+The **Find Anything** card shows **Waiting for Protect** while **Protect control** is disconnected and during the grace period for a new search database session. The three-minute grace period starts each time control connects or reconnects. If PostgreSQL restarts while control is connected, the timer starts over when Keystone first detects the restart.
+
+Once three minutes have elapsed, the next successful database check marks the database as `unreachable` if Keystone still hasn't seen a new Protect session. The card warns that search results may be unavailable. The warning clears automatically when Keystone sees a new session.
+
 <Callout title="Not seeing descriptions or transcripts?">
 
 Open the dashboard and check the service cards first. Each card shows whether the feature is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect**, or reporting an error.
@@ -118,14 +122,14 @@ On the dashboard, `/v1/detect-diff` and subject grounding in `/v1/extract-frame`
 - **`/v1/detect-diff`** takes `current_image_base64` and optionally `baseline_image_base64` (4 MiB each). YOLOX returns `active_subjects` and `static_subjects` with kind, label, confidence and normalized corners. A same-kind overlap at or above `iou_threshold` (0.1–0.95, default 0.55) counts as static.
 - **`/v1/crop-frame`** takes `image_base64` (plain base64 for one JPEG, PNG or WebP still) and a required `hint_box` with normalized `x`, `y`, `w` and `h`. Use coordinates in the encoded image's pixel grid, measured from the top left. The box must have positive width and height and fit inside the image, with a rounding tolerance of 0.0001 at the right and bottom edges. Each side gets padding equal to the greater of 0.08 of the image axis or 0.6 of the box dimension, clipped at the image edge. The response contains `image_base64`, `mime_type` (`image/jpeg`), `width` and `height`. Keystone crops the supplied still locally and scales the crop as needed to fit 1920 px on its longest edge and 256 KiB before base64 encoding. The JSON body is capped at 6 MiB, the compressed input image at 4 MiB, and the raster at 4096 px per edge and 8,847,360 pixels. Two crops can run concurrently, with up to four additional requests waiting for up to two seconds. A full queue or expired wait returns 503.
 - **`/v1/extract-frame`** takes `video_base64` (MP4 up to 10 MiB), `timestamp_sec` (0–600) and optional `max_width` (160–1920, default 1280) for the wide JPEG. Install FFmpeg and ffprobe. The result contains `image_base64`, `mime_type`, `width` and `height`. Passing `subject_kind` adds a normalized `thumbnail_region` or null. YOLOX can ground `person`, `vehicle` and `animal`. For `package` and `none`, the region is null. An optional `hint_box` with normalized `x`, `y`, `w` and `h` guides selection. Set `return_subject_crop` to true for a JPEG of the detected region or fallback hint, with `crop_padding` per side (0–0.5, default 0.15). Subject crops are sliced from the native frame (up to 4096 px wide) before scaling the wide JPEG to `max_width`, and capped at 1920 px on the longest edge, so a crop can exceed `max_width`. When available, the crop uses the fields `subject_crop_base64`, `subject_crop_mime_type`, `subject_crop_width` and `subject_crop_height`.
-  - For a **single frame**, the response includes `timestamp_sec`, the presentation time of the returned wide image in seconds from the start of the clip. It follows the decoded frame when the seek lands between frames, grounding chooses a nearby frame, or extraction falls back near the end of the clip.
+  - For a **single frame**, the response includes `timestamp_sec`, the presentation time of the returned wide image in seconds from the start of the clip. It follows the decoded frame when the seek lands between frames, grounding chooses a nearby frame, or extraction falls back near the end of the clip or to the first decodable frame.
   - **Multiple crops:** set `max_crops` (an integer from 1 to 4) to get up to that many crops of whatever moved in the clip, including subjects that YOLOX doesn't recognize, such as small animals. Keystone samples up to 48 frames spread across the whole clip, finds the moving regions against the clip's still background and follows each one from frame to frame. Each distinct moving subject gets one crop before any subject gets a second. Each crop is cut from the exact frame the motion was found in. When YOLOX is available and a detection overlaps the motion, the crop uses the detected box. When `subject_kind` is `person`, `vehicle` or `animal`, only detections of that kind count. Motion crops are padded by at least 0.35 per side. Every crop is at least 260 px on each edge, unless the frame is smaller, and at most 1024 px.
   - The result adds `subject_crops`, a list in time order. Each crop has `image_base64`, `mime_type`, `width`, `height`, `timestamp_sec`, the normalized `box` and a `source` of `motion`, `detector` or `hint`. The wide image, `thumbnail_region` and the `subject_crop_*` fields describe the crop with the strongest motion, and `crop_source` is that crop's `source`. In this mode, `timestamp_sec` and `return_subject_crop` don't choose the frame.
   - If nothing moved, the result uses the frame at `timestamp_sec`, with one crop of the YOLOX detection or `hint_box`. If neither exists, the result has an empty `subject_crops` list, a null `thumbnail_region` and `crop_source` set to `none`.
   - To ignore burned-in timestamps, logos or other overlays that change from frame to frame, pass up to 8 normalized `exclude_regions` (each with `x`, `y`, `w` and `h`). By default, Keystone scans the whole frame.
 - **`/v1/vlm/json`** sends a required `prompt` (up to 32,000 characters) and optional `system_prompt`, JSON Schema object `schema`, `schema_name` (default `daymark_response`) and `images` to the configured HTTP vision provider. Supply up to 12 JPEGs of 4 MiB each with `image_base64`, `mime_type` and optional `label`. Set `max_image_edge` to an integer from 128 to 1920 to downscale each model input whose longest edge exceeds that many pixels. Keystone keeps the full frame, display orientation, aspect ratio, image order and labels. Images at or below the cap are sent as supplied. Omitting the cap sends all images as supplied. Set `max_tokens` (64–8192, default 1200) and `temperature` (0–2, default 0.1). The result includes parsed JSON in `data`, `model`, `provider` and `usage` with `input_tokens` and `output_tokens` (zero when unreported).
 
-Instead of inline images or video for diff and extraction, use `current_media_url`, `baseline_media_url` or `media_url` under `http://media.internal/`. Redirects are disabled. Invalid requests return 400, upstream failures and unreadable model answers return 502, and unavailable models return 503.
+Instead of inline images or video for diff and extraction, use `current_media_url`, `baseline_media_url` or `media_url` under `http://media.internal/`. Redirects are disabled. Invalid requests return 400, missing media URLs return 404, upstream failures and unreadable model answers return 502, and unavailable models return 503.
 
 ## Activity history [#activity-history]
 
@@ -213,6 +217,8 @@ notifier:
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)
   mqtt_port: 1883
   mqtt_topic_prefix: keystone
+  mqtt_snapshot: false
+  mqtt_transcript: false
 ```
 
 | Setting | Environment variable | Default | What it does |
@@ -224,6 +230,8 @@ notifier:
 | `notifier.mqtt_username` | `KEYSTONE_MQTT_USERNAME` | empty | Optional MQTT username |
 | `notifier.mqtt_password` | `KEYSTONE_MQTT_PASSWORD` | empty | Optional MQTT password |
 | `notifier.mqtt_topic_prefix` | `KEYSTONE_MQTT_TOPIC_PREFIX` | `keystone` | Prefix for the MQTT topic |
+| `notifier.mqtt_snapshot` | `KEYSTONE_MQTT_SNAPSHOT` | `false` | Send the middle frame as a raw JPEG after the caption |
+| `notifier.mqtt_transcript` | `KEYSTONE_MQTT_TRANSCRIPT` | `false` | Send speech transcripts as separate JSON messages |
 
 - **Home Assistant app:** these settings aren't on the **Configuration** tab. Put them in `/data/config.yaml`; Keystone reads them from there and preserves them across restarts and updates.
 - **MQTT support:** MQTT needs the optional `aiomqtt` package. The Docker images, the Linux installer and the Homebrew formula include it. For a manual Python install, run `pip install -e ".[mqtt]"`. Without it, Keystone logs `MQTT configured but aiomqtt is not installed` and skips MQTT.
@@ -232,11 +240,17 @@ See [`notifier`](/docs/reference/configuration/core/#notifier) in the configurat
 
 ### When Keystone sends a notification [#when]
 
-Keystone sends one notification for each video event Protect asks the AI Key to process, after it has indexed and captioned the event. These are the same entries that appear as captions in the dashboard's Activity feed. Without a vision model, or when a caption is skipped for that camera or object type, `description` can be empty while `tags` and `identities` are still sent. Backfill, on-demand summaries, speech transcripts and image-only events don't send notifications.
+Keystone sends one caption notification for each video event Protect asks the AI Key to process, after it has indexed and captioned the event. These are the same entries that appear as captions in the dashboard's Activity feed. Without a vision model, or when a caption is skipped for that camera or object type, `description` can be empty while `tags` and `identities` are still sent. Backfill, on-demand summaries and image-only events don't send notifications. Speech transcripts are optional and go only to MQTT.
+
+After processing succeeds, Keystone queues notifications in memory. All cameras share the same queue, with limits of 32 notifications and 8 MiB of payloads. Both limits include waiting and in-flight notifications. They apply even if you use only webhooks with `mqtt_snapshot` and `mqtt_transcript` off.
+
+If the newest notification would exceed either limit, Keystone drops it in full. Check `worker.notificationsDropped` in `/api/status` for the number of notifications dropped this way.
+
+The 30-second timeout starts when delivery begins and includes any webhook request. On shutdown, Keystone cancels deliveries in progress and discards pending notifications. A drop or timeout leaves the completed job and its Activity entry intact.
 
 ### Payload [#payload]
 
-Webhooks and MQTT messages share these JSON fields. Webhooks can also include a `thumbnail`.
+Webhooks and MQTT captions share these JSON fields. Webhooks can also include a `thumbnail`.
 
 ```json
 {
@@ -310,7 +324,7 @@ notifier:
 
 ### MQTT [#mqtt]
 
-Keystone publishes the JSON payload to `<mqtt_topic_prefix>/events/<cameraId>`, for example `keystone/events/<camera ID>`, without the retain flag. Subscribe to `keystone/events/#` to receive every camera. Failures are logged as `MQTT notification failed`.
+Set `mqtt_host` to receive captions. Snapshots and transcripts are off by default. The example below enables both. Keystone strips trailing slashes from `mqtt_topic_prefix` and publishes all messages with `retain=false`. It logs connection and publish errors as `MQTT notification failed`.
 
 ```yaml title="config.yaml"
 notifier:
@@ -319,4 +333,24 @@ notifier:
   mqtt_username: keystone
   mqtt_password: change-me
   mqtt_topic_prefix: keystone
+  mqtt_snapshot: true
+  mqtt_transcript: true
 ```
+
+| Topic with the default prefix | Payload |
+| --- | --- |
+| `keystone/events/<cameraId>` | Caption JSON |
+| `keystone/events/<cameraId>/snapshot` | Raw JPEG from the middle of the selected frames, when available |
+| `keystone/events/<cameraId>/transcript` | JSON with `source`, `timestamp`, `cameraId`, `cameraName`, `eventId` and `transcript` |
+
+Subscribe to `keystone/events/+` for captions only across all cameras and `keystone/events/+/transcript` for speech. With `keystone/events/#`, your subscriber must handle binary JPEGs alongside JSON when snapshots are enabled.
+
+If vision is disabled or a camera or object type filter skips captioning, the caption's `description` can be empty. With `mqtt_snapshot` enabled, Keystone can still publish the JPEG. Anyone subscribed to the camera's snapshot topic, directly or through a wildcard, can receive that image.
+
+Keystone publishes the caption first, then the JPEG on the same connection. The JPEG has no event ID. A caption-triggered action can still see the previous image. By the time a transcript arrives, the camera may have sent a newer one. For the latest image, trigger on the image entity updating. If you need an image tied to a particular event, use the webhook's inline `thumbnail` when available.
+
+For transcripts, enable [Speech-to-Text](/docs/features/speech-and-audio/#turn-on-stt) in Keystone and Protect. After Keystone sends the result to Protect and records it in Activity, it publishes the same text, up to 500 characters. Use `eventId` to match a transcript to a caption when both arrive. Excluded cameras, empty results and failed jobs produce no transcript message.
+
+In Home Assistant, configure an [MQTT image entity](https://www.home-assistant.io/integrations/image.mqtt/) for each camera. Set its `image_topic` to the camera's snapshot topic, such as `keystone/events/cam-1/snapshot`, using the Protect camera ID. Keystone doesn't publish discovery messages. The entity updates when the next JPEG arrives.
+
+Snapshots and transcripts can reveal private scenes and conversations. Restrict broker access to trusted subscribers. Keystone sends the original frame without resizing it for MQTT. Check the broker's packet size limit if a caption arrives without a snapshot. A broker can drop a large JPEG without reporting an error to Keystone.

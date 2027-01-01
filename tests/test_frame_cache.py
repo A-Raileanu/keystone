@@ -154,7 +154,8 @@ async def recognize(worker, ram_type):
         }
     )
     job = worker._queue.get_nowait()
-    await worker._execute(job)
+    if notify := await worker._execute(job):
+        await notify()
     worker._post_ram_callback.assert_awaited_once()
     await job.frame_write
     return [ts - start for ts, _ in worker.frame_cache.get("event")]
@@ -193,11 +194,14 @@ async def test_slow_failing_write_does_not_delay_callback(worker, monkeypatch):
     assert write_saw_callback == [True]
 
 
-async def test_late_clip_clamps_cached_frame_timestamps(worker):
+async def test_late_clip_clamps_cached_frame_timestamps(worker, jpeg):
     clip = MediaClip(b"mp4")
     clip.lead_s = -3.5
     worker._fetch_bytes.return_value = clip
+    start = 1796876991850
+    worker._nearby_caption_frames = AsyncMock(return_value={start + 2000: jpeg, start + 4000: jpeg})
     assert await recognize(worker, "video") == [3500, 4000]
+    worker._extract_frame.assert_awaited_once_with(clip, 3.0)
 
 
 async def test_frames_are_cached_before_event_is_published(worker, monkeypatch):

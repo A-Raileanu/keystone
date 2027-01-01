@@ -449,7 +449,8 @@ def build_focus_line(focus_objects: list[str] | None, *, grounded: bool = False)
     if "person" in kinds:
         return (
             "Check the frames for a possible person, including in the background. "
-            "If a person is visible, describe them and any visible action. "
+            "If a person is visible, describe them and any visible action; "
+            "do not mistake swaying inanimate objects or furniture for a person. "
             + ("If nobody is visible, omit person tags." if grounded
                else "If nobody is visible, describe the scene and omit person tags.")
         )
@@ -886,6 +887,7 @@ async def post_with_retry(
     payload: dict[str, Any],
     headers: dict[str, str] | None,
     *,
+    allow_redirects: bool = True,
     retry_statuses: Collection[int] = (),
     max_status_retries: int = _HTTP_RETRY_ATTEMPTS,
     backoff_base_s: float = _HTTP_RETRY_BASE_S,
@@ -896,7 +898,7 @@ async def post_with_retry(
     status_attempt = 0
     while True:
         try:
-            resp = await session.post(url, json=payload, headers=headers)
+            resp = await session.post(url, json=payload, headers=headers, allow_redirects=allow_redirects)
         except aiohttp.ClientConnectorError:
             raise
         except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
@@ -1388,7 +1390,12 @@ class VisionClient:
             )
         return text
 
-    def _check_auth(self, label: str, status: int) -> None:
+    def _check_status(self, label: str, status: int) -> None:
+        if 300 <= status < 400:
+            raise RuntimeError(
+                f"{label} HTTP {status}: redirect refused. "
+                "Set vision.base_url to the API base URL that serves requests directly."
+            )
         if status in {401, 403}:
             # Some providers echo the rejected credential in the response body.
             hint = "check backend permissions" if label == "Ollama" else "check vision.api_key and backend permissions"
@@ -1408,9 +1415,9 @@ class VisionClient:
     ) -> dict[str, Any]:
         session = await self._get_session()
         async with await post_with_retry(
-            session, url, payload, headers, retry_statuses=retry_statuses
+            session, url, payload, headers, allow_redirects=False, retry_statuses=retry_statuses
         ) as resp:
-            self._check_auth(label, resp.status)
+            self._check_status(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
                 raise RuntimeError(f"{label} HTTP {resp.status}: {body}")
@@ -1431,8 +1438,10 @@ class VisionClient:
         first_404: str | None = None
         fixes: list[str] = []
         while True:
-            async with await post_with_retry(session, url, payload, headers) as resp:
-                self._check_auth("OpenAI-compatible", resp.status)
+            async with await post_with_retry(
+                session, url, payload, headers, allow_redirects=False
+            ) as resp:
+                self._check_status("OpenAI-compatible", resp.status)
                 if resp.status == 200:
                     data = await resp.json()
                     self._openai_last_url = url

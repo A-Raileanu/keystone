@@ -18,8 +18,8 @@ from PIL import Image, ImageOps
 from .clip_crops import (
     MIN_MULTI_CROP_EDGE,
     extract_sampled_frames,
-    match_detector_box,
     scan_motion_candidates,
+    select_crop_items,
 )
 from .crops import encode_jpeg
 from .geometry import iou_xyxy
@@ -119,14 +119,15 @@ def seek_args(timestamp_sec):
     return ["-ss", f"{fast:.6f}"], ["-ss", "1"]
 
 
-def frame_command(ffmpeg, path, max_width, pre, post, *, trim_start=None):
+def frame_command(ffmpeg, path, max_width, pre, post, *, trim_start=None, timed=False):
     filters = f"scale='min({max_width},iw)':-2"
     output = ["-f", "image2pipe", "pipe:1"]
-    if trim_start is not None:
+    if timed or trim_start is not None:
         # Keep clip-relative PTS through seeking and write the selected frame's PTS
         # in its filename, in microseconds. trim preserves PTS while output -ss does not.
         pre = ["-copyts", "-start_at_zero", *pre]
-        filters = f"trim=start={trim_start:.6f},{filters}"
+        if trim_start is not None:
+            filters = f"trim=start={trim_start:.6f},{filters}"
         output = [
             "-enc_time_base", "1:1000000", "-f", "image2",
             "-frame_pts", "1", str(path.with_name("frame-%d.jpg")),
@@ -161,6 +162,7 @@ async def extract_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
     for command in (
         frame_command(ffmpeg, path, max_width, pre, post),
         frame_command(ffmpeg, path, max_width, ["-sseof", "-0.5"], []),
+        frame_command(ffmpeg, path, max_width, [], []),
     ):
         code, jpeg = await run_process(command)
         if jpeg and code == 0:
@@ -169,7 +171,9 @@ async def extract_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
 
 
 async def _run_timed_frame(ffmpeg, path, max_width, seek, start):
-    code, _ = await run_process(frame_command(ffmpeg, path, max_width, seek, [], trim_start=start))
+    code, _ = await run_process(
+        frame_command(ffmpeg, path, max_width, seek, [], trim_start=start, timed=True)
+    )
     frame = next(path.parent.glob("frame-*.jpg"), None)
     if frame is None:
         return None
@@ -177,7 +181,7 @@ async def _run_timed_frame(ffmpeg, path, max_width, seek, start):
     frame.unlink()
     if code != 0 or not jpeg:
         return None
-    return jpeg, int(frame.stem.removeprefix("frame-")) / 1_000_000
+    return jpeg, max(0.0, int(frame.stem.removeprefix("frame-")) / 1_000_000)
 
 
 async def extract_timed_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
@@ -188,11 +192,15 @@ async def extract_timed_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
 
     duration = await media_duration(path)
     if duration is None or not math.isfinite(duration):
-        return await _run_timed_frame(ffmpeg, path, max_width, ["-sseof", "-0.5"], 0)
-    # Older FFmpeg versions can miss the frame with -sseof on MP4s whose PTS start above zero.
-    fallback = max(0.0, duration - 0.5)
-    pre, _ = seek_args(fallback)
-    return await _run_timed_frame(ffmpeg, path, max_width, pre, fallback)
+        selected = await _run_timed_frame(ffmpeg, path, max_width, ["-sseof", "-0.5"], 0)
+    elif duration > 0.5:
+        # Older FFmpeg versions can miss the frame with -sseof on MP4s whose PTS start above zero.
+        fallback = duration - 0.5
+        pre, _ = seek_args(fallback)
+        selected = await _run_timed_frame(ffmpeg, path, max_width, pre, fallback)
+    if selected is not None:
+        return selected
+    return await _run_timed_frame(ffmpeg, path, max_width, [], None)
 
 
 async def media_duration(path):
@@ -359,6 +367,8 @@ async def read_media(session, body, prefix, limit, *, optional=False):
 
     try:
         async with session.get(body[url_key], allow_redirects=False) as response:
+            if response.status == 404:
+                raise web.HTTPNotFound()
             if response.status != 200:
                 raise web.HTTPBadGateway()
             if (response.content_length or 0) > limit:
@@ -417,37 +427,38 @@ async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_
         candidates, fps = await scan_motion_candidates(
             run_process, ffmpeg, path, duration, max_crops=max_crops, exclude=exclude
         )
+        unique_indices = sorted({cand.frame_index for cand in candidates})
         jpegs = await extract_sampled_frames(
             run_process,
             ffmpeg,
             path,
             fps,
-            [cand.frame_index for cand in candidates],
+            unique_indices,
             NATIVE_CROP_MAX_WIDTH,
         )
         if jpegs:
-            all_dets = await detect_optional(service, [jpegs[cand.frame_index] for cand in candidates])
+            ordered = [idx for idx in unique_indices if idx in jpegs]
+            all_dets = await detect_optional(service, [jpegs[idx] for idx in ordered])
+            detections_by_index = {
+                idx: list(subject_boxes(dets)) for idx, dets in zip(ordered, all_dets, strict=True)
+            }
             detect_kind = kind if kind in DETECTABLE_KINDS else None
-            items = []
-            for cand, dets in zip(candidates, all_dets, strict=True):
-                matched = match_detector_box(list(subject_boxes(dets)), cand.box, detect_kind)
-                box = matched or cand.box
-                source = "detector" if matched is not None else "motion"
-                items.append((jpegs[cand.frame_index], box, cand.timestamp_sec, source, cand.strength))
+            items = select_crop_items(candidates, jpegs, detections_by_index, kind=detect_kind)
             return None, items
 
-        fallback_jpeg = await extract_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
-        if not fallback_jpeg:
+        extracted = await extract_timed_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
+        if not extracted:
             raise ValueError("Cannot extract a frame from this clip")
+        fallback_jpeg, fallback_time = extracted
         items = []
         if kind is None or kind in DETECTABLE_KINDS:
             found = await detect_optional(service, [fallback_jpeg])
             chosen = best_subject(found[-1] if found else [], kind, hint)
             region = region_from_box(chosen)
             if region is not None:
-                items.append((fallback_jpeg, region, round(timestamp, 2), "detector", 1.0))
+                items.append((fallback_jpeg, region, round(fallback_time, 2), "detector", 1.0))
         if not items and hint is not None:
-            items.append((fallback_jpeg, hint, round(timestamp, 2), "hint", 1.0))
+            items.append((fallback_jpeg, hint, round(fallback_time, 2), "hint", 1.0))
         return fallback_jpeg, items
 
 
@@ -533,8 +544,8 @@ def _crop_image(image, box, padding, *, min_edge=0, min_padding=0):
     return image.crop((left, top, right, bottom))
 
 
-def _encode_crop(image, box, padding, *, min_edge=0, max_edge=CROP_MAX_EDGE):
-    crop = _crop_image(image, box, padding, min_edge=min_edge)
+def _encode_crop(image, box, padding, *, min_edge=0, max_edge=CROP_MAX_EDGE, min_padding=0):
+    crop = _crop_image(image, box, padding, min_edge=min_edge, min_padding=min_padding)
     crop.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     output = io.BytesIO()
     crop.save(output, format="JPEG", quality=90)
@@ -560,7 +571,7 @@ def multi_crop_result(fallback_jpeg, items, padding, max_width):
     result = None
     crops = []
     for index, (jpeg, box, timestamp_sec, source, _) in enumerate(items):
-        eff_padding = max(padding, 0.35) if source == "motion" else padding
+        eff_padding = max(padding, 0.35)
         with Image.open(io.BytesIO(jpeg)) as image:
             if index == hero_index:
                 result = _encode_wide(jpeg, image, max_width)
@@ -570,6 +581,7 @@ def multi_crop_result(fallback_jpeg, items, padding, max_width):
                 eff_padding,
                 min_edge=MIN_MULTI_CROP_EDGE,
                 max_edge=MULTI_CROP_MAX_EDGE,
+                min_padding=0.04,
             )
         crops.append(
             {

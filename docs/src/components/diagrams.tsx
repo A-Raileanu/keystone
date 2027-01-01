@@ -98,8 +98,8 @@ export function NetworkDiagram() {
 
         {/* Arrow 3: Keystone -> Protect AI Port */}
         <line x1="348" y1="184" x2="190" y2="184" stroke="var(--color-fd-muted-foreground)" strokeWidth="1.25" markerEnd="url(#ks-arrow-muted)" />
-        <text x="266" y="176" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--color-fd-muted-foreground)">TCP 7550/7551 · 7447</text>
-        <text x="266" y="198" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">AI Port FLV &amp; RTSP</text>
+        <text x="266" y="176" textAnchor="middle" fontSize="9" fontFamily="var(--font-mono)" fill="var(--color-fd-muted-foreground)">TCP 6666 · 7550/7551 · 7447</text>
+        <text x="266" y="198" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">AI Port snapshots · FLV · RTSP</text>
 
         {/* Arrow 4: UDP 10001 Discovery */}
         <line x1="190" y1="234" x2="342" y2="234" stroke="var(--color-fd-muted-foreground)" strokeWidth="1.25" strokeDasharray="4 3" markerStart="url(#ks-arrow-muted)" markerEnd="url(#ks-arrow-muted)" />
@@ -146,7 +146,7 @@ export function CameraFlowDiagram() {
         <rect x="8" y="122" width="214" height="82" rx="10" fill="var(--color-fd-secondary)" stroke="var(--color-fd-border)" strokeWidth="1.25" />
         <text x="24" y="146" fontSize="12.5" fontWeight="600" fill="var(--color-fd-foreground)">ONVIF · G3 · Nest</text>
         <text x="24" y="164" fontSize="11" fill="var(--color-fd-muted-foreground)">Reolink, Amcrest, Scrypted, etc.</text>
-        <text x="24" y="184" fontSize="10.5" fontFamily="var(--font-mono)" fill="var(--color-fd-primary)">Pair up to 10 HD / AI Port</text>
+        <text x="24" y="184" fontSize="10.5" fontFamily="var(--font-mono)" fill="var(--color-fd-primary)">Pair with an AI Port</text>
 
         {/* Virtual AI Port box (bottom track only) */}
         <rect x="272" y="122" width="194" height="82" rx="10" fill="var(--color-fd-card)" stroke="var(--color-fd-primary)" strokeWidth="1.5" />
