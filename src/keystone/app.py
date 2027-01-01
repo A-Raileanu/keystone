@@ -41,6 +41,7 @@ from .ort_runtime import (
     openvino_available,
 )
 from .ram_tags import RamTagVocabulary
+from .resources import ResourceMonitor
 from .search import SearchService
 from .search_db import SearchDbMonitor
 from .stt import Transcriber, create_transcriber
@@ -78,6 +79,7 @@ class KeystoneRuntime:
             DeviceStateStore(self.config.state_dir, self.config.device.mac) if ai_key else None
         )
         self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
+        self.resources = ResourceMonitor(self.history)
         token = os.environ.get("KEYSTONE_EVENT_CLIP_TOKEN", "").strip()
         self.event_clips = EventClips(token, self.config.ffmpeg_path) if self.config.web.enabled else None
         self.frame_cache = EventFrameCache() if self.config.web.enabled else None
@@ -250,6 +252,7 @@ class KeystoneRuntime:
             "cameras": self._status_cameras(),
             "acceleration": self._acceleration_status(inference),
             "inference": inference,
+            "resources": self.resources.status(),
             "faces": self.faces.status() if self.faces else {"enabled": False},
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
             "stt": self._stt_status(protect_ai),
@@ -638,6 +641,7 @@ class KeystoneRuntime:
                     LOG.error("%s", msg)
                     raise OSError(exc.errno, msg) from exc
                 raise
+            self.resources.start()
             LOG.info(
                 "Status UI listening on http://%s:%d",
                 self.config.web.bind_host,
@@ -817,6 +821,7 @@ class KeystoneRuntime:
         if self.stt is not None:
             await self.stt.close()
         await self.notifier.close()
+        await self.resources.stop()
         self.history.close()
         if not aiport_cleanup_ok:
             LOG.error(

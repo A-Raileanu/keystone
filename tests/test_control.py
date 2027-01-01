@@ -1756,6 +1756,7 @@ async def test_app_stop_orders_control_before_search():
         stt=None,
         notifier=_Closable("notifier"),
         history=_History(),
+        resources=SimpleNamespace(stop=AsyncMock()),
     )
     await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
     assert order.index("control") < order.index("search")
@@ -1791,6 +1792,7 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
         stt=None,
         notifier=_Closable(),
         history=_History(),
+        resources=SimpleNamespace(stop=AsyncMock()),
     )
     await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
     assert len(fake.aiports) == 1
@@ -1911,6 +1913,7 @@ async def test_runtime_stop_closes_flv_before_management_cleanup_and_can_retry(w
         stt=None,
         notifier=SimpleNamespace(close=AsyncMock()),
         history=SimpleNamespace(close=lambda: None),
+        resources=SimpleNamespace(stop=AsyncMock()),
     )
     stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
     await asyncio.wait_for(cleanup_entered.wait(), 1)

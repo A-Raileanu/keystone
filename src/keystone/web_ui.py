@@ -45,6 +45,7 @@ from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+from .resources import resource_history
 from .web_admin import SESSION_COOKIE, SESSION_SECONDS, DashboardAdmin
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
@@ -476,6 +477,16 @@ def create_status_app(
             raise web.HTTPServiceUnavailable(text="Activity history is unavailable") from exc
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
+    async def api_resources(request: web.Request) -> web.Response:
+        assert history is not None
+        try:
+            result = await asyncio.to_thread(resource_history, history, request.query.get("range", "24h"))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise web.HTTPServiceUnavailable(text="Resource history is unavailable") from exc
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
     async def healthz(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
@@ -496,6 +507,7 @@ def create_status_app(
     app.router.add_get("/api/activity", api_activity)
     if history is not None:
         app.router.add_get("/api/history", api_history)
+        app.router.add_get("/api/resources", api_resources)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/metrics", metrics)
     if admin is not None:

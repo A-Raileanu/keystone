@@ -5,6 +5,7 @@ import { Activity } from "@/components/activity"
 import { Cameras } from "@/components/cameras"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
+import { Resources } from "@/components/resources"
 import { ServiceSheet, Services } from "@/components/services"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
@@ -30,6 +31,7 @@ export default function App() {
   const historyTime = data.connection === "snapshot" ? now : data.lastUpdated ?? now
   const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live, data.refresh)
   const showAnimals = status.animalReview && !localHistory
+  const showResources = Boolean(status.resources?.supported) && !localHistory
   const [animals, setAnimals] = useState<AnimalSummary | null>()
   const services = useMemo(
     () => deriveServices(status, events, feed, showAnimals ? animals : undefined),
@@ -66,6 +68,7 @@ export default function App() {
           setTheme={setPreference}
           sections={[
             { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
+            ...(showResources ? [{ id: "resources", label: "Resources" }] : []),
             { id: "cameras", label: "Cameras" },
             ...(showAnimals ? [{ id: "animals", label: "Animals" }] : []),
             { id: "activity", label: "Activity", count: history.counts?.all },
@@ -85,6 +88,7 @@ export default function App() {
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
+          {showResources && <Resources current={status.resources ?? {}} live={data.live} />}
           <Cameras
             cameras={cameras}
             aiportEnabled={Boolean(status.aiport?.enabled)}

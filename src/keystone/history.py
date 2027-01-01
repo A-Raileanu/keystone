@@ -20,6 +20,7 @@ from .history_query import MINUTE_MS, RETENTION_MS, index_activity
 LOG = logging.getLogger(__name__)
 
 MAX_THUMB_ITEMS = 20
+RESOURCE_RETENTION_MS = 7 * 24 * 3_600_000
 
 
 # Keep recovery work bounded while a state volume is full or locked.
@@ -76,6 +77,15 @@ class HistoryStore:
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS camera_minute_totals
                 ON camera_event_minute(minute_ms, camera_id, count);
+            CREATE TABLE IF NOT EXISTS resource_minute (
+                minute_ms INTEGER PRIMARY KEY,
+                cpu REAL,
+                keystone_cpu REAL,
+                memory REAL,
+                memory_total REAL,
+                keystone_memory REAL,
+                gpu REAL
+            );
         """)
         self._pending: deque[_Write] = deque()
         self._needs_retry = False
@@ -105,11 +115,15 @@ class HistoryStore:
         now = time.monotonic()
         if now < self._next_cleanup:
             return
-        cutoff = int(time.time() * 1000) - RETENTION_MS
+        now_ms = int(time.time() * 1000)
+        cutoff = now_ms - RETENTION_MS
         self._writer.execute("DELETE FROM activity WHERE timestamp < ?", (cutoff,))
         self._writer.execute("DELETE FROM history_gap WHERE last_ms < ?", (cutoff,))
         self._writer.execute(
             "DELETE FROM camera_event_minute WHERE minute_ms < ?", (cutoff - cutoff % MINUTE_MS,)
+        )
+        self._writer.execute(
+            "DELETE FROM resource_minute WHERE minute_ms < ?", (now_ms - RESOURCE_RETENTION_MS,)
         )
         self._next_cleanup = now + 3600
 
@@ -142,6 +156,17 @@ class HistoryStore:
             if not self._try_write(write):
                 return
             self._retry_writes(write.time_ms)
+
+    def record_resources(self, minute_ms: int, averages: dict[str, float | None]) -> None:
+        """Save one minute of resource use. A failed write only leaves a gap in the chart."""
+        with self._lock, self._writer:
+            self._prune_if_due()
+            self._writer.execute(
+                """INSERT OR REPLACE INTO resource_minute
+                   (minute_ms, cpu, keystone_cpu, memory, memory_total, keystone_memory, gpu)
+                   VALUES (:minute_ms, :cpu, :keystone_cpu, :memory, :memory_total, :keystone_memory, :gpu)""",
+                {"minute_ms": minute_ms, **averages},
+            )
 
     def retry_pending(self) -> None:
         """A quiet camera can still recover when storage becomes writable."""

@@ -37,6 +37,7 @@ Keystone runs a local status page on `127.0.0.1:8088` (no login).
 - **Overall health** at the top, with a summary such as **All systems operational** or the services that need attention.
 - **Service cards** for **Protect control**, **Find Anything**, **Vision captions**, **Speech to text**, **Face recognition**, **License plates**, **Face enhance** and the **Virtual AI Port**. Every card shows whether the service is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect** (when Protect itself has Speech-to-Text turned off), or reporting an error.
 - **The hardware badge** at the top right, for example **CPU** or **OpenVINO · GPU**. Select it to see the detected hardware, the execution provider for each model and the video decode backend.
+- **Resources:** CPU, memory and GPU use now and over the last 7 days. See [Resource use](#resources).
 - **Cameras:** the paired cameras, with frames analyzed and events for the selected period. See [Activity history](#activity-history).
 - **Activity:** a feed of captions, detections, faces, plates, audio events, packages, transcripts, on-demand summaries and Enhance Face runs. Select an entry to see its description, tags, identities, plates, transcript, processing details and the raw event.
 
@@ -96,6 +97,7 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
 | `/api/activity` | Recent activity as JSON |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
+| `/api/resources?range=7d` | [Resource use](#resources) chart points, averages and peaks for `1h`, `24h` (default) or `7d` |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
 
@@ -142,6 +144,16 @@ Keystone keeps 30 days of activity in `<state_dir>/activity.sqlite3`. Only the 2
 If the database becomes unavailable, the dashboard shows recent activity and camera counts from the current session. Keystone retries buffered writes when storage recovers and marks known gaps in the archive. Restarting while the database is still unwritable loses entries held only in memory.
 
 The dashboard is a React + [shadcn/ui](https://ui.shadcn.com) app compiled into a single self-contained HTML file that ships inside Keystone, so it needs no internet access and no Node.js at runtime. Keystone embeds a status snapshot in the page and polls for updates while the dashboard is open. To change or rebuild the dashboard, see [Development](/docs/reference/development/).
+
+## Resource use [#resources]
+
+On Linux, the **Resources** section charts CPU, memory and GPU use for the last **1 hour**, **24 hours** or **7 days**. Hover over a chart, or focus it and press the arrow keys, to read the values at a point in time.
+
+- **System** is everything running on the host, VM or container that Keystone sees. In an LXC container, the figures follow the limits that the host reports to the container.
+- **Keystone** is the Keystone service and the FFmpeg processes it starts. It doesn't include PostgreSQL or a separate vision server such as Ollama. CPU is a percentage of all cores together.
+- **GPU** is Keystone's use of the busiest GPU engine, such as `render` for inference or `video` for decoding. It doesn't include other programs on the same GPU. Keystone reads it from the Intel and AMD graphics drivers, so it needs no extra privileges. NVIDIA GPUs aren't reported.
+
+Keystone takes a sample every 10 seconds and saves one average per minute in `<state_dir>/activity.sqlite3` for 7 days. Longer ranges group minutes into one point (5 minutes for 24 hours, 30 minutes for 7 days), so a short spike can be lower on the chart than in **Peak**, which shows the busiest single minute. Gaps in a line mean that Keystone wasn't running. The section doesn't appear on macOS or in the demo.
 
 ## Prometheus metrics [#metrics]
 

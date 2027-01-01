@@ -2,6 +2,8 @@
 // Every field is optional: the dashboard must render against older runtimes,
 // partially-initialised subsystems and sanitized demo payloads alike.
 
+import type { ResourceStatus } from "@/lib/resources"
+
 export type Dict = Record<string, unknown>
 
 export interface ProtectAiSettings {
@@ -337,6 +339,7 @@ export interface KeystoneStatus {
   enhance?: EnhanceStatus
   aiport?: AiPortStatus
   inference?: Record<string, InferenceHealth>
+  resources?: ResourceStatus
 }
 
 export interface Identity {
